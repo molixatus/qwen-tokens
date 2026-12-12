@@ -1,4 +1,4 @@
-"""Qwen Tokens: a small always-on-top token meter for a local llama.cpp server.
+"""Qwen Tokens: a small always-on-top token meter for local llama.cpp servers.
 
     ● 48.8 tok/s · 1.2K tok · 687 ppts | 39.4K / 131.1K [=====     ]
 
@@ -7,8 +7,9 @@
   ppts        prompt tokens processed per second
   used / ctx  context used by the latest request, out of the server's n_ctx
 
+Watches one or more llama-servers (one row each) and can find them by itself.
 Drag to move. Double-click to toggle compact. Right-click (bar or tray icon) for settings.
-Usage: qwen_tokens [--url http://127.0.0.1:8080]
+Usage: qwen_tokens [--url http://127.0.0.1:8080 [--url ...]]
 """
 
 from __future__ import annotations
@@ -17,20 +18,25 @@ import argparse
 import json
 import os
 import queue
+import re
+import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
 import urllib.request
-from tkinter import simpledialog
+from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 DEFAULT_URL = "http://127.0.0.1:8080"
 POLL_S = 0.5
+NAME_RETRY_S = 10
 IDLE_RESET_S = 20  # "each turn" mode: a new request after this much idle starts a new count
 BAR_W, BAR_H = 60, 8
+# probed when the listening ports can't be listed (non-Windows)
+COMMON_PORTS = [*range(8000, 8100), *range(5000, 5011), 1234, 3000, 7860, 9000, 9090, 10000, 11434]
 
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), APP_ID)
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
@@ -45,12 +51,14 @@ YELLOW = "#f0b429"
 RED = "#ef5350"
 FONT = ("Segoe UI Semibold", 10)
 FONT_DIM = ("Segoe UI", 10)
+FONT_SMALL = ("Segoe UI", 9)
 
 
 # --------------------------------------------------------------------------- config
 
 DEFAULTS = {
-    "server_url": DEFAULT_URL,
+    "servers": [DEFAULT_URL],
+    "auto_find": True,  # at startup, add any llama-servers found running
     "x": None,
     "y": None,
     "compact": False,
@@ -65,9 +73,14 @@ def load_config() -> dict:
     cfg = dict(DEFAULTS)
     try:
         with open(CONFIG_FILE, encoding="utf-8") as f:
-            cfg.update(json.load(f))
+            stored = json.load(f)
+        if "servers" not in stored and stored.get("server_url"):  # 1.0 config
+            stored["servers"] = [stored["server_url"]]
+        stored.pop("server_url", None)
+        cfg.update(stored)
     except (OSError, ValueError):
         pass
+    cfg["servers"] = [u for u in (normalize_url(s) for s in cfg.get("servers") or []) if u] or [DEFAULT_URL]
     return cfg
 
 
@@ -131,17 +144,113 @@ def set_startup(enabled: bool) -> None:
                 pass
 
 
-# --------------------------------------------------------------------------- polling
+# --------------------------------------------------------------------------- servers
 
 def fmt_k(n: float) -> str:
     return f"{n / 1000:.1f}K" if n >= 1000 else f"{int(n)}"
 
 
-class Poller:
-    """Polls llama-server's /slots and derives live rates from what changed."""
+def normalize_url(url: str) -> str:
+    url = (url or "").strip().rstrip("/")
+    if url and "://" not in url:
+        url = "http://" + url
+    for suffix in ("/slots", "/v1"):
+        if url.endswith(suffix):
+            url = url[: -len(suffix)]
+    return url
 
-    def __init__(self, url: str):
+
+def port_of(url: str) -> str:
+    m = re.search(r":(\d+)$", url)
+    return f":{m.group(1)}" if m else url.split("://")[-1]
+
+
+def fetch_json(url: str, timeout: float):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def model_name(url: str, timeout: float = 2) -> str:
+    """Short model name from /v1/models: the alias if set, else the .gguf file name."""
+    try:
+        data = fetch_json(f"{url}/v1/models", timeout)
+    except Exception:  # noqa: BLE001
+        return ""
+    name = ""
+    if isinstance(data, dict):
+        if data.get("data"):
+            name = data["data"][0].get("id", "")
+        elif data.get("models"):
+            name = data["models"][0].get("name") or data["models"][0].get("model", "")
+    name = re.split(r"[\\/]", name)[-1]
+    name = re.sub(r"\.gguf$", "", name, flags=re.I)
+    name = re.sub(r"-\d{5}-of-\d{5}$", "", name)
+    return name[:28]
+
+
+def is_llama_slots(data) -> bool:
+    return isinstance(data, list) and bool(data) and isinstance(data[0], dict) and "n_ctx" in data[0]
+
+
+def listening_ports() -> list[int]:
+    """Local TCP ports in LISTENING state (Windows: netstat). Empty if they can't be listed."""
+    if sys.platform != "win32":
+        return []
+    try:
+        out = subprocess.run(
+            ["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).stdout
+    except Exception:  # noqa: BLE001
+        return []
+    ports = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[0] == "TCP" and parts[3] == "LISTENING":
+            addr, _, port = parts[1].rpartition(":")
+            if addr in ("127.0.0.1", "0.0.0.0", "[::]", "[::1]") and port.isdigit():
+                ports.add(int(port))
+    return sorted(ports)
+
+
+def find_servers() -> list[dict]:
+    """Finds llama-servers on this machine: [{url, name, slots, ctx}], sorted by port."""
+    ports = listening_ports() or COMMON_PORTS
+
+    def probe(port: int):
+        url = f"http://127.0.0.1:{port}"
+        try:
+            data = fetch_json(f"{url}/slots", 0.8)
+        except Exception:  # noqa: BLE001
+            return None
+        if not is_llama_slots(data):
+            return None
+        return {"url": url, "name": model_name(url, 1.5), "slots": len(data), "ctx": data[0].get("n_ctx", 0)}
+
+    with ThreadPoolExecutor(max_workers=32) as pool:
+        found = [r for r in pool.map(probe, ports) if r]
+    return sorted(found, key=lambda r: int(port_of(r["url"])[1:]))
+
+
+def check_server(url: str) -> str:
+    """One-line verdict on whether url is a llama-server with /slots."""
+    try:
+        data = fetch_json(f"{url}/slots", 3)
+    except Exception as e:  # noqa: BLE001
+        return f"✗ Not reachable: {e}"
+    if not is_llama_slots(data):
+        return "✗ Reached it, but /slots didn't answer like llama-server"
+    name = model_name(url)
+    return f"✓ {name or 'llama-server'}: {len(data)} slot(s), context {fmt_k(data[0].get('n_ctx', 0))}"
+
+
+class Poller:
+    """Polls one llama-server's /slots and derives live rates from what changed."""
+
+    def __init__(self, url: str, reset_mode: str = "request"):
         self.url = url
+        self.name = ""
+        self._name_at = 0.0
         self.prev: dict[int, tuple] = {}  # slot -> (task, decoded, prompt_done, t_decoded, t_prompt)
         self.out_rate = 0.0
         self.pp_rate = 0.0
@@ -150,35 +259,42 @@ class Poller:
         self.busy = False
         self.up = False
         self.error = ""
-        self.reset_mode = "request"
+        self._fails = 0
+        self.reset_mode = reset_mode
         self.total = 0  # output tokens for the current prompt
         self._base = 0  # finished requests' output in this turn ("turn" mode)
         self._cur_task = None
         self._cur_decoded = 0
         self._last_busy = 0.0
         self.lock = threading.Lock()
+        self._stop = threading.Event()
 
-    def set_url(self, url: str) -> None:
+    def snapshot(self) -> dict:
         with self.lock:
-            self.url = url
-            self.prev.clear()
-            self.out_rate = self.pp_rate = 0.0
-            self.used = self.ctx = 0
-            self.total = self._base = self._cur_decoded = 0
-            self._cur_task = None
+            return {
+                "url": self.url, "name": self.name, "up": self.up, "busy": self.busy, "total": self.total,
+                "out_rate": self.out_rate, "pp_rate": self.pp_rate, "used": self.used, "ctx": self.ctx,
+            }
 
     def poll_once(self) -> None:
         try:
-            with urllib.request.urlopen(f"{self.url}/slots", timeout=2) as r:
-                slots = json.loads(r.read())
+            slots = fetch_json(f"{self.url}/slots", 4)
             if not isinstance(slots, list):
                 raise ValueError("unexpected /slots response")
-        except Exception as e:  # noqa: BLE001 - any failure means "offline"
-            with self.lock:
-                self.up, self.busy, self.error = False, False, str(e)
+        except Exception as e:  # noqa: BLE001
+            # a busy server can be slow to answer: only call it offline after a few misses in a row
+            self._fails += 1
+            if self._fails >= 3 or not self.up:
+                with self.lock:
+                    self.up, self.busy, self.error = False, False, str(e)
             return
+        self._fails = 0
 
         now = time.monotonic()
+        if not self.name and now - self._name_at > NAME_RETRY_S:
+            self._name_at = now
+            self.name = model_name(self.url)
+
         busy_any = False
         best = None  # (n_ctx, used, task, decoded) of the slot to report
         for s in slots:
@@ -232,10 +348,17 @@ class Poller:
         self._cur_decoded = max(self._cur_decoded, decoded)
         self.total = self._base + self._cur_decoded
 
-    def run(self) -> None:
-        while True:
+    def start(self) -> "Poller":
+        threading.Thread(target=self._run, daemon=True).start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
             self.poll_once()
-            time.sleep(POLL_S)
+            self._stop.wait(POLL_S)
 
 
 # --------------------------------------------------------------------------- icon + tray
@@ -279,11 +402,13 @@ class Tray:
         menu = Menu(
             Item("Show bar", do(lambda: self.m.set_visible(not cfg["visible"])),
                  checked=lambda _i: bool(cfg["visible"]), default=True),
+            Item("Servers…", do(self.m.open_servers)),
+            Item("Find servers now", do(lambda: self.m.auto_find(report=True))),
+            Menu.SEPARATOR,
             Item("Compact", do(lambda: self.m.toggle_compact(flip=True)), checked=lambda _i: bool(cfg["compact"])),
             Item("Always on top", do(self.m.flip_topmost), checked=lambda _i: bool(cfg["topmost"])),
             Item("Start with Windows", do(self.m.flip_startup), checked=lambda _i: startup_enabled(),
                  visible=sys.platform == "win32"),
-            Item("Server URL…", do(self.m.ask_url)),
             Menu.SEPARATOR,
             Item("Quit", do(self.m.quit)),
         )
@@ -302,6 +427,13 @@ class Tray:
             self._active = active
             self.icon.icon = self._images[active]
 
+    def notify(self, text: str) -> None:
+        if self.icon:
+            try:
+                self.icon.notify(text, APP_NAME)
+            except Exception:  # noqa: BLE001 - notifications are best-effort
+                pass
+
     def refresh(self) -> None:
         if self.icon:
             self.icon.update_menu()
@@ -311,59 +443,353 @@ class Tray:
             self.icon.stop()
 
 
+# --------------------------------------------------------------------------- servers dialog
+
+def styled_button(parent, text, cmd, primary=False):
+    return tk.Button(
+        parent, text=text, command=cmd, font=FONT_DIM, relief="flat", padx=12, pady=3,
+        bg=GREEN if primary else BAR_BG, fg=BG if primary else FG,
+        activebackground=SEP, activeforeground=FG, cursor="hand2",
+    )
+
+
+class ServersDialog:
+    """Centered, in-front window to manage the watched servers. Doesn't block the bar."""
+
+    def __init__(self, meter: "Meter"):
+        self.m = meter
+        self.urls: list[str] = list(meter.cfg["servers"])
+        self.labels: dict[str, str] = {}  # url -> status text shown in the list
+        self.win = w = tk.Toplevel(meter.root)
+        w.title(f"{APP_NAME}: servers")
+        w.configure(bg=BG, padx=16, pady=14)
+        w.resizable(False, False)
+        w.attributes("-topmost", True)
+        try:
+            from PIL import ImageTk
+
+            self._icon = ImageTk.PhotoImage(draw_icon(32))
+            w.iconphoto(False, self._icon)
+        except Exception:  # noqa: BLE001 - Pillow is optional
+            pass
+
+        tk.Label(w, text="llama-servers to watch", bg=BG, fg=FG, font=FONT).grid(row=0, column=0, columnspan=4, sticky="w")
+        self.listbox = tk.Listbox(
+            w, height=5, width=56, font=FONT_DIM, bg=BAR_BG, fg=FG, selectbackground=SEP, selectforeground=FG,
+            relief="flat", highlightthickness=1, highlightcolor=GREEN, highlightbackground=SEP, activestyle="none",
+        )
+        self.listbox.grid(row=1, column=0, columnspan=4, sticky="we", pady=(6, 6))
+
+        row2 = tk.Frame(w, bg=BG)
+        row2.grid(row=2, column=0, columnspan=4, sticky="we")
+        styled_button(row2, "Auto-find", self.auto_find, primary=True).pack(side="left")
+        styled_button(row2, "Test", self.test).pack(side="left", padx=(6, 0))
+        styled_button(row2, "Remove", self.remove).pack(side="left", padx=(6, 0))
+
+        tk.Label(w, text="Add a server by URL", bg=BG, fg=DIM, font=FONT_SMALL).grid(
+            row=3, column=0, columnspan=4, sticky="w", pady=(12, 0))
+        self.var = tk.StringVar()
+        self.entry = tk.Entry(
+            w, textvariable=self.var, font=FONT_DIM, bg=BAR_BG, fg=FG, insertbackground=FG, relief="flat",
+            highlightthickness=1, highlightcolor=GREEN, highlightbackground=SEP,
+        )
+        self.entry.grid(row=4, column=0, columnspan=3, sticky="we", pady=(4, 0), ipady=4)
+        styled_button(w, "Add", self.add).grid(row=4, column=3, sticky="e", padx=(6, 0), pady=(4, 0))
+        self.entry.bind("<Return>", lambda _e: self.add())
+
+        self.status = tk.Label(w, text="", bg=BG, fg=DIM, font=FONT_SMALL, anchor="w", justify="left", wraplength=420)
+        self.status.grid(row=5, column=0, columnspan=4, sticky="we", pady=(10, 10))
+
+        self.auto_var = tk.BooleanVar(value=bool(meter.cfg["auto_find"]))
+        tk.Checkbutton(
+            w, text="Find servers automatically at startup", variable=self.auto_var, bg=BG, fg=DIM,
+            selectcolor=BAR_BG, activebackground=BG, activeforeground=FG, font=FONT_SMALL,
+        ).grid(row=6, column=0, columnspan=2, sticky="w")
+        styled_button(w, "Cancel", w.destroy).grid(row=6, column=2, sticky="e", padx=(6, 0))
+        styled_button(w, "Save", self.save, primary=True).grid(row=6, column=3, sticky="e", padx=(6, 0))
+        w.grid_columnconfigure(0, weight=1)
+        w.bind("<Escape>", lambda _e: w.destroy())
+
+        for p in meter.pollers.values():  # show what we already know
+            s = p.snapshot()
+            self.labels[s["url"]] = (f"{s['name'] or 'llama-server'} · ctx {fmt_k(s['ctx'])}" if s["up"] else "offline")
+        self.render()
+
+        w.update_idletasks()
+        sw, sh = w.winfo_screenwidth(), w.winfo_screenheight()
+        w.geometry(f"+{(sw - w.winfo_reqwidth()) // 2}+{(sh - w.winfo_reqheight()) // 3}")
+        w.deiconify()
+        w.lift()
+        w.focus_force()
+        self.entry.focus_set()
+
+    def alive(self) -> bool:
+        try:
+            return bool(self.win.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def render(self) -> None:
+        self.listbox.delete(0, "end")
+        for u in self.urls:
+            extra = self.labels.get(u, "")
+            self.listbox.insert("end", f"{u}   {extra}" if extra else u)
+        if not self.urls:
+            self.listbox.insert("end", "(none: use Auto-find or add one below)")
+
+    def say(self, text: str) -> None:
+        if self.alive():
+            color = GREEN if text.startswith("✓") else RED if text.startswith("✗") else DIM
+            self.status.config(text=text, fg=color)
+
+    def selected(self) -> str | None:
+        sel = self.listbox.curselection()
+        return self.urls[sel[0]] if sel and sel[0] < len(self.urls) else None
+
+    def add(self) -> None:
+        url = normalize_url(self.var.get())
+        if not url:
+            self.say("✗ Type a URL, e.g. http://127.0.0.1:8080")
+            return
+        if url not in self.urls:
+            self.urls.append(url)
+        self.var.set("")
+        self.render()
+        self.test(url)
+
+    def remove(self) -> None:
+        url = self.selected()
+        if url:
+            self.urls.remove(url)
+            self.render()
+            self.say(f"Removed {url}")
+        else:
+            self.say("Select a server in the list first.")
+
+    def test(self, url: str | None = None) -> None:
+        url = url or self.selected()
+        if not url:
+            self.say("Select a server in the list first.")
+            return
+        self.say(f"Checking {url}…")
+
+        def work():
+            verdict = check_server(url)
+
+            def done():
+                if not self.alive():
+                    return
+                self.labels[url] = verdict[2:] if verdict.startswith("✓") else "offline"
+                self.render()
+                self.say(f"{verdict}  ({url})")
+
+            self.m.commands.put(done)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def auto_find(self) -> None:
+        self.say("Looking for llama-servers on this computer…")
+
+        def work():
+            found = find_servers()
+
+            def done():
+                if not self.alive():
+                    return
+                if not found:
+                    self.say("✗ No llama-server found. Is it running, with /slots enabled?")
+                    return
+                new = 0
+                for r in found:
+                    self.labels[r["url"]] = f"{r['name'] or 'llama-server'} · ctx {fmt_k(r['ctx'])}"
+                    if r["url"] not in self.urls:
+                        self.urls.append(r["url"])
+                        new += 1
+                found_urls = {r["url"] for r in found}
+                for u in self.urls:  # mark the ones that didn't answer
+                    if u not in found_urls and u.startswith("http://127.0.0.1"):
+                        self.labels.setdefault(u, "offline")
+                self.render()
+                names = ", ".join(f"{port_of(r['url'])} {r['name']}".strip() for r in found)
+                self.say(f"✓ Found {len(found)}: {names}. {new} added. Remove any you don't want, then Save.")
+
+            self.m.commands.put(done)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def save(self) -> None:
+        if not self.urls:
+            self.say("✗ Keep at least one server.")
+            return
+        self.m.cfg["auto_find"] = self.auto_var.get()
+        self.m.set_servers(self.urls)
+        self.win.destroy()
+
+
+# --------------------------------------------------------------------------- bar rows
+
+class Row:
+    """One server's line on the bar."""
+
+    def __init__(self, meter: "Meter", url: str):
+        self.url = url
+        f = meter.rows  # all rows share one grid, so their columns line up
+        self.dot = tk.Label(f, text="●", bg=BG, fg=DIM, font=FONT_DIM)
+        self.name = tk.Label(f, text="", bg=BG, fg=DIM, font=FONT_SMALL, width=0)
+        self.speed = tk.Label(f, text="-- tok/s", bg=BG, fg=DIM, font=FONT)
+        self.total = tk.Label(f, text="· 0 tok", bg=BG, fg=DIM, font=FONT_DIM)
+        self.pp = tk.Label(f, text="· -- ppts", bg=BG, fg=DIM, font=FONT_DIM)
+        self.sep = tk.Label(f, text="|", bg=BG, fg=SEP, font=FONT_DIM)
+        self.ctx = tk.Label(f, text="-- / --", bg=BG, fg=DIM, font=FONT_DIM)
+        self.bar = tk.Canvas(f, width=BAR_W, height=BAR_H, bg=BG, highlightthickness=0)
+        self.widgets = [self.dot, self.name, self.speed, self.total, self.pp, self.sep, self.ctx, self.bar]
+
+    def layout(self, row: int, show_name: bool, compact: bool) -> None:
+        for w in self.widgets:
+            w.grid_forget()
+        cells = [(self.dot, "w"), (self.name, "w") if show_name else None, (self.speed, "e"), (self.total, "w"),
+                 None if compact else (self.pp, "w"), (self.sep, "w"), (self.ctx, "e"), (self.bar, "w")]
+        col = 0
+        for cell in cells:
+            if cell:
+                w, sticky = cell
+                w.grid(row=row, column=col, sticky=sticky, padx=(0, 6) if w is not self.bar else (2, 0), pady=1)
+            col += 1
+
+    def destroy(self) -> None:
+        for w in self.widgets:
+            w.destroy()
+
+    def update(self, s: dict) -> None:
+        self.name.config(text=f"{s['name'] or 'llama'} {port_of(s['url'])}")
+        self.bar.delete("all")
+        if not s["up"]:
+            self.dot.config(fg=RED)
+            self.speed.config(text="offline", fg=DIM)
+            for w in (self.total, self.pp, self.ctx):
+                w.config(text="")
+            return
+        live = FG if s["busy"] else DIM
+        self.dot.config(fg=GREEN if s["busy"] else DIM)
+        self.speed.config(text=f"{s['out_rate']:.1f} tok/s" if s["out_rate"] else "-- tok/s", fg=live)
+        self.total.config(text=f"· {fmt_k(s['total'])} tok", fg=live)
+        self.pp.config(text=f"· {s['pp_rate']:.0f} ppts" if s["pp_rate"] else "· -- ppts")
+        self.ctx.config(text=f"{fmt_k(s['used'])} / {fmt_k(s['ctx'])}" if s["ctx"] else "-- / --", fg=live)
+        frac = min(1.0, s["used"] / s["ctx"]) if s["ctx"] else 0.0
+        color = GREEN if frac < 0.6 else YELLOW if frac < 0.85 else RED
+        self.bar.create_rectangle(0, 0, BAR_W, BAR_H, fill=BAR_BG, outline="")
+        if frac > 0:
+            self.bar.create_rectangle(0, 0, max(2, int(BAR_W * frac)), BAR_H, fill=color, outline="")
+
+
 # --------------------------------------------------------------------------- window
 
 class Meter:
-    def __init__(self, cfg: dict, poller: Poller):
+    def __init__(self, cfg: dict):
         self.cfg = cfg
-        self.p = poller
+        self.commands: queue.Queue = queue.Queue()
+        self.pollers: dict[str, Poller] = {}
+        self.row_widgets: dict[str, Row] = {}
+        self._dialog: ServersDialog | None = None
+
         self.root = tk.Tk()
         self.root.title(APP_NAME)
         self.root.overrideredirect(True)
         self.root.configure(bg=BG)
         self.root.attributes("-topmost", bool(cfg["topmost"]))
         self.root.attributes("-alpha", float(cfg["opacity"]))
-
-        frame = tk.Frame(self.root, bg=BG, padx=10, pady=5)
-        frame.pack()
-        self.dot = tk.Label(frame, text="●", bg=BG, fg=DIM, font=FONT_DIM)
-        self.speed = tk.Label(frame, text="-- tok/s", bg=BG, fg=DIM, font=FONT)
-        self.total_lbl = tk.Label(frame, text="· 0 tok", bg=BG, fg=DIM, font=FONT_DIM)
-        self.pp = tk.Label(frame, text="· -- ppts", bg=BG, fg=DIM, font=FONT_DIM)
-        self.sep = tk.Label(frame, text="|", bg=BG, fg=SEP, font=FONT_DIM)
-        self.ctx = tk.Label(frame, text="-- / --", bg=BG, fg=DIM, font=FONT_DIM)
-        self.bar = tk.Canvas(frame, width=BAR_W, height=BAR_H, bg=BG, highlightthickness=0)
-        for w in (self.dot, self.speed, self.total_lbl, self.pp, self.sep, self.ctx):
-            w.pack(side="left", padx=(0, 6))
-        self.bar.pack(side="left", padx=(2, 0))
+        self.rows = tk.Frame(self.root, bg=BG, padx=10, pady=5)
+        self.rows.pack()
 
         self.topmost_var = tk.BooleanVar(value=bool(cfg["topmost"]))
         self.compact_var = tk.BooleanVar(value=bool(cfg["compact"]))
         self.startup_var = tk.BooleanVar(value=startup_enabled())
         self.opacity_var = tk.DoubleVar(value=float(cfg["opacity"]))
         self.reset_var = tk.StringVar(value=cfg["total_reset"])
-        self.p.reset_mode = cfg["total_reset"]
         self.menu = self.build_menu()
-        self.commands: queue.Queue = queue.Queue()
+        self.bind_bar(self.root)
+        self.bind_bar(self.rows)
         self.tray = Tray(self)
 
-        for w in (self.root, frame, self.dot, self.speed, self.total_lbl, self.pp, self.sep, self.ctx, self.bar):
-            w.bind("<ButtonPress-1>", self.start_drag)
-            w.bind("<B1-Motion>", self.drag)
-            w.bind("<ButtonRelease-1>", lambda _e: self.save())
-            w.bind("<Double-Button-1>", lambda _e: self.toggle_compact(flip=True))
-            w.bind("<Button-3>", lambda e: self.menu.tk_popup(e.x_root, e.y_root))
-
-        self.apply_compact()
+        self.set_servers(cfg["servers"], save=False)
         self.place()
         if not cfg["visible"] and self.tray.ok:
             self.root.withdraw()
+        if cfg["auto_find"]:
+            self.auto_find(report=False)
         self.tick()
+
+    # servers ---------------------------------------------------------------
+    def set_servers(self, urls: list[str], save: bool = True) -> None:
+        urls = list(dict.fromkeys(u for u in (normalize_url(x) for x in urls) if u)) or [DEFAULT_URL]
+        for url in list(self.pollers):
+            if url not in urls:
+                self.pollers.pop(url).stop()
+                self.row_widgets.pop(url).destroy()
+        for url in urls:
+            if url not in self.pollers:
+                self.pollers[url] = Poller(url, self.cfg["total_reset"]).start()
+                row = Row(self, url)
+                for w in row.widgets:
+                    self.bind_bar(w)
+                self.row_widgets[url] = row
+        self.cfg["servers"] = urls
+        self.relayout()
+        if save:
+            self.save()
+
+    def auto_find(self, report: bool) -> None:
+        """Adds running llama-servers that aren't watched yet (in the background)."""
+
+        def work():
+            found = find_servers()
+
+            def done():
+                new = [r["url"] for r in found if r["url"] not in self.pollers]
+                if new:
+                    # a default server that isn't running is dropped once a real one is found
+                    keep = [u for u in self.cfg["servers"]
+                            if not (u == DEFAULT_URL and not self.pollers[u].snapshot()["up"] and u not in
+                                    {r["url"] for r in found})]
+                    self.set_servers(keep + new)
+                if report:
+                    if found:
+                        names = ", ".join(f"{port_of(r['url'])} {r['name']}".strip() for r in found)
+                        self.tray.notify(f"Found {len(found)} server(s): {names}" + ("" if new else " (already watched)"))
+                    else:
+                        self.tray.notify("No llama-server found on this computer.")
+
+            self.commands.put(done)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def open_servers(self) -> None:
+        if self._dialog is not None and self._dialog.alive():
+            self._dialog.win.lift()
+            self._dialog.win.focus_force()
+            return
+        self._dialog = ServersDialog(self)
+
+    # layout ----------------------------------------------------------------
+    def relayout(self) -> None:
+        many = len(self.cfg["servers"]) > 1
+        for i, url in enumerate(self.cfg["servers"]):  # config order
+            if url in self.row_widgets:
+                self.row_widgets[url].layout(i, show_name=many, compact=bool(self.cfg["compact"]))
+
+    def bind_bar(self, w) -> None:
+        w.bind("<ButtonPress-1>", self.start_drag)
+        w.bind("<B1-Motion>", self.drag)
+        w.bind("<ButtonRelease-1>", lambda _e: self.save())
+        w.bind("<Double-Button-1>", lambda _e: self.toggle_compact(flip=True))
+        w.bind("<Button-3>", lambda e: self.menu.tk_popup(e.x_root, e.y_root))
 
     # menu -----------------------------------------------------------------
     def build_menu(self) -> tk.Menu:
         m = tk.Menu(self.root, tearoff=0)
-        m.add_command(label="Server URL…", command=self.ask_url)
+        m.add_command(label="Servers…", command=self.open_servers)
+        m.add_command(label="Find servers now", command=lambda: self.auto_find(report=True))
+        m.add_separator()
         m.add_checkbutton(label="Compact", variable=self.compact_var, command=self.toggle_compact)
         m.add_checkbutton(label="Always on top", variable=self.topmost_var, command=self.toggle_topmost)
         if sys.platform == "win32":
@@ -384,35 +810,19 @@ class Meter:
         m.add_command(label="Quit", command=self.quit)
         return m
 
-    def ask_url(self) -> None:
-        url = simpledialog.askstring(
-            APP_NAME, "llama-server URL:", initialvalue=self.cfg["server_url"], parent=self.root
-        )
-        if url and url.strip():
-            url = url.strip().rstrip("/")
-            if "://" not in url:
-                url = "http://" + url
-            self.cfg["server_url"] = url
-            self.p.set_url(url)
-            self.save()
-
     def toggle_compact(self, flip: bool = False) -> None:
         if flip:
             self.compact_var.set(not self.compact_var.get())
         self.cfg["compact"] = self.compact_var.get()
-        self.apply_compact()
+        self.relayout()
         self.save()
-
-    def apply_compact(self) -> None:
-        if self.cfg["compact"]:
-            self.pp.pack_forget()
-        elif not self.pp.winfo_ismapped():
-            self.pp.pack(side="left", padx=(0, 6), after=self.total_lbl)
+        self.tray.refresh()
 
     def toggle_topmost(self) -> None:
         self.cfg["topmost"] = self.topmost_var.get()
         self.root.attributes("-topmost", self.cfg["topmost"])
         self.save()
+        self.tray.refresh()
 
     def flip_topmost(self) -> None:
         self.topmost_var.set(not self.topmost_var.get())
@@ -437,8 +847,9 @@ class Meter:
 
     def set_reset(self) -> None:
         self.cfg["total_reset"] = self.reset_var.get()
-        with self.p.lock:
-            self.p.reset_mode = self.cfg["total_reset"]
+        for p in self.pollers.values():
+            with p.lock:
+                p.reset_mode = self.cfg["total_reset"]
         self.save()
 
     def set_visible(self, visible: bool) -> None:
@@ -457,17 +868,28 @@ class Meter:
 
     def quit(self) -> None:
         self.save()
+        for p in self.pollers.values():
+            p.stop()
         self.tray.stop()
         self.root.destroy()
 
     # position -------------------------------------------------------------
+    def desktop_bounds(self) -> tuple[int, int, int, int]:
+        """(x, y, width, height) of the whole desktop across all monitors, in Tk's coordinates."""
+        if sys.platform == "win32":
+            import ctypes
+
+            gsm = ctypes.windll.user32.GetSystemMetrics  # SM_X/Y/CX/CYVIRTUALSCREEN
+            w, h = gsm(78), gsm(79)
+            if w and h:
+                return gsm(76), gsm(77), w, h
+        return 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+
     def place(self) -> None:
         self.root.update_idletasks()
         x, y = self.cfg.get("x"), self.cfg.get("y")
-        vx, vy = self.root.winfo_vrootx(), self.root.winfo_vrooty()
-        vw = self.root.winfo_vrootwidth() or self.root.winfo_screenwidth()
-        vh = self.root.winfo_vrootheight() or self.root.winfo_screenheight()
-        on_screen = isinstance(x, int) and isinstance(y, int) and vx - 50 <= x < vx + vw - 20 and vy <= y < vy + vh - 10
+        dx, dy, dw, dh = self.desktop_bounds()
+        on_screen = isinstance(x, int) and isinstance(y, int) and dx - 50 <= x < dx + dw - 20 and dy <= y < dy + dh - 10
         if not on_screen:
             sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
             x, y = (sw - self.root.winfo_reqwidth()) // 2, sh - 140
@@ -486,39 +908,26 @@ class Meter:
 
     # drawing --------------------------------------------------------------
     def tick(self) -> None:
-        while True:  # commands from the tray thread
+        while True:  # work handed over from the tray and background threads
             try:
                 self.commands.get_nowait()()
             except queue.Empty:
                 break
-        with self.p.lock:
-            up, busy, total = self.p.up, self.p.busy, self.p.total
-            out_rate, pp_rate, used, ctx = self.p.out_rate, self.p.pp_rate, self.p.used, self.p.ctx
-        self.bar.delete("all")
-        if not up:
-            self.dot.config(fg=RED)
-            self.speed.config(text="llama-server offline", fg=DIM)
-            self.total_lbl.config(text="")
-            self.pp.config(text="")
-            self.ctx.config(text="")
-            self.tray.set_status(f"{APP_NAME}: llama-server offline", False)
-        else:
-            live = FG if busy else DIM
-            self.dot.config(fg=GREEN if busy else DIM)
-            self.speed.config(text=f"{out_rate:.1f} tok/s" if out_rate else "-- tok/s", fg=live)
-            self.total_lbl.config(text=f"· {fmt_k(total)} tok", fg=live)
-            self.pp.config(text=f"· {pp_rate:.0f} ppts" if pp_rate else "· -- ppts")
-            self.tray.set_status(
-                f"{APP_NAME}: {out_rate:.1f} tok/s · {fmt_k(total)} tok\n"
-                f"{fmt_k(used)} / {fmt_k(ctx)} context" + (" · working" if busy else ""),
-                busy,
-            )
-            self.ctx.config(text=f"{fmt_k(used)} / {fmt_k(ctx)}" if ctx else "-- / --", fg=live)
-            frac = min(1.0, used / ctx) if ctx else 0.0
-            color = GREEN if frac < 0.6 else YELLOW if frac < 0.85 else RED
-            self.bar.create_rectangle(0, 0, BAR_W, BAR_H, fill=BAR_BG, outline="")
-            if frac > 0:
-                self.bar.create_rectangle(0, 0, max(2, int(BAR_W * frac)), BAR_H, fill=color, outline="")
+        lines, any_busy = [], False
+        for url in self.cfg["servers"]:
+            p, row = self.pollers.get(url), self.row_widgets.get(url)
+            if not p or not row:
+                continue
+            s = p.snapshot()
+            row.update(s)
+            any_busy |= s["busy"]
+            label = s["name"] or port_of(url)
+            if s["up"]:
+                lines.append(f"{label}: {s['out_rate']:.1f} tok/s · {fmt_k(s['total'])} tok · "
+                             f"{fmt_k(s['used'])}/{fmt_k(s['ctx'])}")
+            else:
+                lines.append(f"{label}: offline")
+        self.tray.set_status("\n".join(lines) or APP_NAME, any_busy)
         self.root.after(250, self.tick)
 
 
@@ -526,7 +935,7 @@ class Meter:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=APP_NAME)
-    ap.add_argument("--url", help=f"llama-server base URL (default {DEFAULT_URL}; saved for next time)")
+    ap.add_argument("--url", action="append", help=f"llama-server base URL; repeat for several (default {DEFAULT_URL})")
     args = ap.parse_args()
 
     if not single_instance():
@@ -534,10 +943,8 @@ def main() -> None:
 
     cfg = load_config()
     if args.url:
-        cfg["server_url"] = args.url.strip().rstrip("/")
-    poller = Poller(cfg["server_url"])
-    threading.Thread(target=poller.run, daemon=True).start()
-    Meter(cfg, poller).root.mainloop()
+        cfg["servers"] = [normalize_url(u) for u in args.url]
+    Meter(cfg).root.mainloop()
 
 
 if __name__ == "__main__":

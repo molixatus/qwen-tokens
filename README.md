@@ -1,14 +1,21 @@
 # Qwen Tokens
 
-A tiny always-on-top Windows bar, with a tray icon, that shows **live token stats** for a local [llama.cpp](https://github.com/ggml-org/llama.cpp) server (`llama-server`), whichever app you use to talk to it:
+A tiny always-on-top Windows bar, with a tray icon, that shows **live token stats** for local [llama.cpp](https://github.com/ggml-org/llama.cpp) servers (`llama-server`), whichever app you use to talk to them. It finds your servers by itself and shows one row per server:
 
 ```
 ● 19.1 tok/s · 1.2K tok · 687 ppts | 87.8K / 131.1K ▰▰▰▰▱▱
 ```
 
+With more than one server, each row starts with the model name and port, and the columns line up:
+
+```
+● Qwen4-35B-A3B :8091   34.2 tok/s · 251 tok · 690 ppts |  3.9K / 131.1K ▰▱▱▱▱▱
+● qwen3-coder   :8080   31.3 tok/s · 179 tok · 512 ppts | 21.2K / 32.8K  ▰▰▰▰▱▱
+```
+
 | Field | Meaning |
 | --- | --- |
-| ● | green while the server is working, grey when idle, red when it can't be reached |
+| ● | green while the server is working, grey when idle, red when it can't be reached (the row then says *offline*) |
 | **tok/s** | output tokens per second, live while the model writes |
 | **tok** | total output tokens for the current prompt; resets on each new prompt |
 | **ppts** | prompt tokens processed per second, live while it reads the prompt |
@@ -42,11 +49,11 @@ That writes `dist\QwenTokens.exe`.
 
 - **Drag** the bar anywhere; it remembers where you left it.
 - **Double-click** to toggle compact mode (hides ppts).
-- **Right-click** for the menu: server URL, compact, always on top, **Start with Windows**, opacity, when the token total resets, hide bar, quit.
+- **Right-click** for the menu: servers, find servers now, compact, always on top, **Start with Windows**, opacity, when the token total resets, hide bar, quit.
 
 ### Tray icon
 
-The app puts an icon in the Windows notification area. It turns green while the server is working, and hovering it shows the current stats. Click it to show or hide the bar; right-click for the same settings plus Quit. Windows 11 may put new icons under the **^** overflow at first; drag it onto the taskbar to keep it visible.
+The app puts an icon in the Windows notification area. It turns green while the server is working, and hovering it shows the current stats for each server. Click it to show or hide the bar; right-click for the same settings plus Quit. Windows 11 may put new icons under the **^** overflow at first; drag it onto the taskbar to keep it visible.
 
 ### Token total
 
@@ -57,12 +64,22 @@ The app puts an icon in the Windows notification area. It turns green while the 
 
 Only one copy runs at a time. Settings are saved in `%APPDATA%\QwenTokens\config.json`.
 
-## Server address
+## Servers
 
-The default is `http://127.0.0.1:8080`. Change it from the right-click menu (**Server URL…**) or at launch:
+**Automatic:** at startup the app looks for llama-servers running on this computer and adds any it finds. It checks every listening local port, so a server on any port is found. **Find servers now** (right-click the bar or tray icon) runs the same search on demand.
+
+**Servers… window** (right-click → **Servers…**):
+
+- **Auto-find** searches now and lists what it finds, with each model's name and context size.
+- **Test** checks the selected server; **Remove** drops it.
+- **Add** takes any URL, such as another machine on your network (`http://192.168.1.20:8080`).
+- **Find servers automatically at startup** turns the startup search on or off.
+- **Save** applies the list; the bar shows one row per server.
+
+**At launch:** `--url` sets the list (repeat it for several):
 
 ```
-QwenTokens.exe --url http://127.0.0.1:8081
+QwenTokens.exe --url http://127.0.0.1:8080 --url http://127.0.0.1:8091
 ```
 
 ## Requirements
@@ -72,7 +89,7 @@ QwenTokens.exe --url http://127.0.0.1:8081
 
 ## How it works
 
-Every half second it reads `<server>/slots`, which reports, for each slot, the request's prompt size, how much of the prompt has been processed, and how many tokens have been generated. Speeds are worked out from how those numbers change. llama-server reports prompt progress in batch-sized jumps, so ppts is timed between jumps.
+Every half second it reads each server's `/slots`, which reports, for each slot, the request's prompt size, how much of the prompt has been processed, and how many tokens have been generated. Speeds are worked out from how those numbers change. llama-server reports prompt progress in batch-sized jumps, so ppts is timed between jumps.
 
 ## License
 
