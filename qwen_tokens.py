@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -189,6 +190,29 @@ def is_local(url: str) -> bool:
 def fetch_json(url: str, timeout: float):
     with urllib.request.urlopen(url, timeout=timeout) as r:
         return json.loads(r.read())
+
+
+def post_json(url: str, body: dict, timeout: float) -> tuple[int, dict]:
+    """POSTs JSON; returns (HTTP status, parsed reply) and doesn't raise on HTTP errors."""
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        except ValueError:
+            return e.code, {}
+
+
+def server_kind(url: str) -> str:
+    """'strata' for a Strata server (its own /metrics and load/unload), else 'llama' (llama.cpp)."""
+    try:
+        h = fetch_json(f"{url}/health", 2)
+    except Exception:  # noqa: BLE001
+        return ""
+    return "strata" if isinstance(h, dict) and h.get("service") == "strata" else "llama"
 
 
 def model_name(url: str, timeout: float = 2) -> str:
@@ -375,8 +399,39 @@ class Launchers:
         threading.Thread(target=work, daemon=True).start()
         self.m.tray.refresh()
 
+    def strata(self, url: str, action: str) -> None:
+        """Strata: 'unload' gives the GPU back (the server keeps running); 'load' loads the model again."""
+        if self.state.get(url):
+            return
+        name = self.m.display_name(url)
+        self.state[url] = "loading" if action == "load" else "unloading"
+        self.started_at[url] = time.monotonic()
+
+        def work():
+            try:
+                code, reply = post_json(f"{url}/{action}", {}, 900 if action == "load" else 30)
+            except Exception as e:  # noqa: BLE001
+                self.done(url, f"{name}: couldn't {action}: {e}")
+                return
+            status = reply.get("status") or (reply.get("error") or {}).get("message") or f"HTTP {code}"
+            if action == "unload":
+                msg = {"unloaded": f"{name} unloaded; its GPU memory is free. Load it again from the bar.",
+                       "not loaded": f"{name} wasn't loaded.",
+                       "busy": f"{name} is busy with a prompt; unload it when it finishes."}.get(
+                    status, f"{name}: unload answered {status}")
+            else:
+                msg = f"{name} is loaded and ready." if code == 200 else f"{name} didn't load: {status}"
+            self.done(url, msg)
+
+        threading.Thread(target=work, daemon=True).start()
+        self.m.tray.refresh()
+
     def stop(self, url: str) -> None:
         if self.state.get(url):
+            return
+        p = self.m.pollers.get(url)
+        if p and p.snapshot()["kind"] == "strata":
+            self.strata(url, "unload")
             return
         lch = self.for_url(url)
         name = (lch.get("name") if lch else "") or self.m.display_name(url)
@@ -428,6 +483,10 @@ class Poller:
         self._cur_task = None
         self._cur_decoded = 0
         self._last_busy = 0.0
+        self.kind = ""  # "llama" | "strata", learned from /health
+        self.loaded = True  # Strata: is the model in memory
+        self._strata_task = 0
+        self._strata_prev = (False, 0, 0)  # (busy, generated, prompt_tokens)
         self.lock = threading.Lock()
         self._stop = threading.Event()
 
@@ -436,26 +495,74 @@ class Poller:
             return {
                 "url": self.url, "name": self.name, "up": self.up, "busy": self.busy, "total": self.total,
                 "out_rate": self.out_rate, "pp_rate": self.pp_rate, "used": self.used, "ctx": self.ctx,
-                "down_since": self.down_since,
+                "down_since": self.down_since, "kind": self.kind, "loaded": self.loaded,
             }
 
+    def _offline(self, e: Exception) -> None:
+        # a busy server can be slow to answer: only call it offline after a few misses in a row,
+        # unless the connection was refused, which means nothing is listening any more
+        self._fails += 1
+        refused = isinstance(getattr(e, "reason", e), ConnectionRefusedError)
+        if refused or self._fails >= 3 or not self.up:
+            with self.lock:
+                if self.up:
+                    self.down_since = time.monotonic()
+                self.up, self.busy, self.error = False, False, str(e)
+                self.name, self.kind = "", ""  # another server may come up on this port
+                self._name_at = 0.0
+
+    def _poll_strata(self) -> None:
+        """Strata: /metrics has a 'live' section with state, prompt progress, tokens generated and speed."""
+        try:
+            m = fetch_json(f"{self.url}/metrics", 4)
+            live, eng = m.get("live") or {}, m.get("engine") or {}
+        except Exception as e:  # noqa: BLE001
+            self._offline(e)
+            return
+        self._fails = 0
+        now = time.monotonic()
+        state = live.get("state") or "idle"
+        busy = state in ("reading", "generating")
+        gen = int(live.get("generated") or 0)
+        prompt = int(live.get("prompt_tokens") or 0)
+        was_busy, prev_gen, prev_prompt = self._strata_prev
+        if busy and (not was_busy or gen < prev_gen or (prompt and prompt != prev_prompt and gen <= prev_gen)):
+            self._strata_task += 1  # a new request
+        self._strata_prev = (busy, gen, prompt)
+        if not self.name and now - self._name_at > NAME_RETRY_S:
+            self._name_at = now
+            self.name = short_model(eng.get("model") or "") or model_name(self.url)
+        with self.lock:
+            self.up, self.busy, self.error = True, busy, ""
+            self.loaded = state != "unloaded"
+            self.ctx = int(eng.get("context") or eng.get("max_context") or self.ctx or 0)
+            if state == "generating" and live.get("tok_s"):
+                self.out_rate = float(live["tok_s"])
+            read, total = live.get("prompt_read"), live.get("prompt_total")
+            if live.get("prefill_tok_s_mean"):  # Strata's own prompt-reading speed (what its Monitor shows)
+                self.pp_rate = float(live["prefill_tok_s_mean"])
+            if busy:
+                self.used = (int(total or prompt) if state == "reading" else prompt) + gen
+                self._count(self._strata_task, gen, now)
+                self._last_busy = now
+
     def poll_once(self) -> None:
+        if not self.kind:
+            kind = server_kind(self.url)
+            if not kind:
+                self._offline(ConnectionError("no answer from /health"))
+                return
+            with self.lock:
+                self.kind = kind
+        if self.kind == "strata":
+            self._poll_strata()
+            return
         try:
             slots = fetch_json(f"{self.url}/slots", 4)
             if not isinstance(slots, list):
                 raise ValueError("unexpected /slots response")
         except Exception as e:  # noqa: BLE001
-            # a busy server can be slow to answer: only call it offline after a few misses in a row,
-            # unless the connection was refused, which means nothing is listening any more
-            self._fails += 1
-            refused = isinstance(getattr(e, "reason", e), ConnectionRefusedError)
-            if refused or self._fails >= 3 or not self.up:
-                with self.lock:
-                    if self.up:
-                        self.down_since = time.monotonic()
-                    self.up, self.busy, self.error = False, False, str(e)
-                    self.name = ""  # another model may come up on this port
-                    self._name_at = 0.0
+            self._offline(e)
             return
         self._fails = 0
 
@@ -978,7 +1085,7 @@ class Row:
         self.sep = tk.Label(f, text="|", bg=BG, fg=SEP, font=FONT_DIM)
         self.ctx = tk.Label(f, text="-- / --", bg=BG, fg=DIM, font=FONT_DIM)
         self.bar = tk.Canvas(f, width=BAR_W, height=BAR_H, bg=BG, highlightthickness=0)
-        self.btn = tk.Label(f, text="", bg=BG, fg=DIM, font=FONT_DIM, cursor="hand2", width=6)
+        self.btn = tk.Label(f, text="", bg=BG, fg=DIM, font=FONT_DIM, cursor="hand2", width=9, anchor="w")
         self.btn.bind("<Button-1>", self.click)
         self.btn.bind("<Enter>", lambda _e: self.btn.config(fg=FG))
         self.btn.bind("<Leave>", lambda _e: self.btn.config(fg=self._btn_fg))
@@ -1014,6 +1121,8 @@ class Row:
             lch = self.m.launchers.for_url(self.url)
             if lch:
                 self.m.launchers.start(lch)
+        elif self._action == "load":
+            self.m.launchers.strata(self.url, "load")
         return "break"  # don't start a drag
 
     def set_button(self, action: str | None, text: str, color: str) -> None:
@@ -1025,12 +1134,18 @@ class Row:
         self.name.config(text=f"{name} {port_of(self.url)}")
         self.bar.delete("all")
 
+        strata = s["kind"] == "strata"
         # start / stop button
-        if state == "starting":
+        if state in ("starting", "loading"):
             secs = int(time.monotonic() - (started_at or time.monotonic()))
             self.set_button(None, f"… {secs}s", YELLOW)
-        elif state == "stopping":
+        elif state in ("stopping", "unloading"):
             self.set_button(None, "…", YELLOW)
+        elif strata and s["up"] and not s["loaded"]:
+            self.set_button("load", "▶ Load", GREEN)
+        elif strata and s["up"]:
+            armed = time.monotonic() < self._armed_until
+            self.set_button("stop", "Unload?" if armed else "■ Unload", RED if armed else DIM)
         elif s["up"] and is_local(self.url):
             armed = time.monotonic() < self._armed_until
             self.set_button("stop", "Stop?" if armed else "■ Stop", RED if armed else DIM)
@@ -1039,6 +1154,12 @@ class Row:
         else:
             self.set_button(None, "", DIM)
 
+        if s["up"] and strata and not s["loaded"]:
+            self.dot.config(fg=YELLOW if state == "loading" else DIM)
+            self.speed.config(text="loading…" if state == "loading" else "unloaded", fg=DIM)
+            for w in (self.total, self.pp, self.ctx):
+                w.config(text="")
+            return
         if not s["up"]:
             self.dot.config(fg=YELLOW if state == "starting" else DIM if launcher else RED)
             self.speed.config(text="loading…" if state == "starting" else "stopped" if launcher else "offline",
@@ -1182,10 +1303,16 @@ class Meter:
             p = self.pollers.get(url)
             if not p:
                 continue
-            up, state, lch = p.snapshot()["up"], self.launchers.busy(url), self.launchers.for_url(url)
+            snap = p.snapshot()
+            up, state, lch = snap["up"], self.launchers.busy(url), self.launchers.for_url(url)
             name = self.display_name(url)
             if state:
                 out.append((f"{name}: {state}…", lambda: None, False))
+            elif up and snap["kind"] == "strata":
+                if snap["loaded"]:
+                    out.append((f"Unload {name}", lambda u=url: self.launchers.strata(u, "unload"), True))
+                else:
+                    out.append((f"Load {name}", lambda u=url: self.launchers.strata(u, "load"), True))
             elif up and is_local(url):
                 out.append((f"Stop {name}", lambda u=url: self.launchers.stop(u), True))
             elif not up and lch:
@@ -1372,6 +1499,8 @@ class Meter:
             label = self.display_name(url)
             if state:
                 lines.append(f"{label}: {state}…")
+            elif s["up"] and not s["loaded"]:
+                lines.append(f"{label}: unloaded")
             elif s["up"]:
                 lines.append(f"{label}: {s['out_rate']:.1f} tok/s · {fmt_k(s['total'])} tok · "
                              f"{fmt_k(s['used'])}/{fmt_k(s['ctx'])}")

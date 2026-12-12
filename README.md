@@ -1,6 +1,6 @@
 # Qwen Tokens
 
-A tiny always-on-top Windows bar, with a tray icon, that shows **live token stats** for local [llama.cpp](https://github.com/ggml-org/llama.cpp) servers (`llama-server`), and **starts and stops** them. It finds running servers by itself and shows one row per server:
+A tiny always-on-top Windows bar, with a tray icon, that shows **live token stats** for local [llama.cpp](https://github.com/ggml-org/llama.cpp) servers (`llama-server`) and [Strata](https://github.com/Niko1221/Strata) servers, and **starts and stops** them. It finds running servers by itself and shows one row per server:
 
 ```
 ● qwen4-35b-a3b :8080   25.5 tok/s · 2.6K tok · 687 ppts | 66.3K / 131.1K ▰▰▰▱▱▱  ■ Stop
@@ -24,7 +24,7 @@ With several servers, the rows line up:
 | bar | context fill: green, yellow from 60%, red from 85% |
 | **▶ Start / ■ Stop** | start the server (needs a launcher), or stop it and free its RAM and VRAM |
 
-It works with any model llama-server runs and any client: Claude Code, OpenCode, a chat UI, scripts. It reads the server directly, so nothing needs a plugin.
+It works with any model llama-server or Strata runs, and any client: Claude Code, OpenCode, a chat UI, scripts. It reads the server directly, so nothing needs a plugin.
 
 ## Install
 
@@ -58,6 +58,12 @@ That writes `dist\QwenTokens.exe`.
 - **■ Stop** on a row stops that server: click once, then click **Stop?** again within 3 seconds. It ends the process listening on that port (and anything it started), which frees its RAM and VRAM. Stop works on any server running on this computer, however it was started.
 - **▶ Start** appears on a stopped server that has a **launcher**. While it loads, the row shows *loading…* and a timer; a notification says when it's ready, or points to the log if it fails.
 - The tray menu has the same **Start …** / **Stop …** entries.
+
+### Strata
+
+Strata servers are detected automatically (from `/health`) and read from Strata's `/metrics`, the same numbers its Monitor tab shows: output speed, tokens generated, prompt-reading speed and context.
+
+On a Strata row the button is **■ Unload** / **▶ Load**: Unload asks Strata to give the GPU back (its server keeps running, and the next request loads the model again); Load loads it now. Strata refuses to unload while a prompt is running, and the notification says so. Starting and quitting Strata itself stays with the Strata app.
 
 ### Launchers
 
@@ -102,7 +108,7 @@ QwenTokens.exe --url http://127.0.0.1:8080 --url http://192.168.1.20:8080
 ## Requirements
 
 - Windows 10 or 11 (the source also runs on macOS and Linux with Python's Tk, minus Start with Windows, auto-find on every port, and stop for servers it didn't start).
-- A `llama-server` with the `/slots` endpoint enabled. It is on by default; `--no-slots` turns it off.
+- A `llama-server` with the `/slots` endpoint enabled (on by default; `--no-slots` turns it off), or a Strata server.
 
 ## How it works
 
