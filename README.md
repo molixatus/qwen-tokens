@@ -82,10 +82,13 @@ The app puts an icon in the Windows notification area. It turns green while a se
 
 ### Token total
 
-**tok** counts the output tokens generated for the current prompt. Right-click → **Reset token total** sets when it starts over:
+**tok** counts the output tokens generated in the current chat. A coding agent sends a new request to the server for every step, so the count keeps adding across all of them. Right-click → **Reset token total** sets when it starts over:
 
-- **Every request** (default): each request sent to the server starts a new count.
-- **Every turn**: keeps counting across back-to-back requests, such as a coding agent's tool steps, and starts over when a request arrives after 20 seconds of idle.
+- **When a new chat starts** (default): the count starts over when a request doesn't continue the last prompt. The app tells by how much of the last prompt the server reused from its cache: the next step of the same chat reuses nearly all of it, a different chat very little. Follow-up messages in the same chat keep adding.
+- **Every request**: each request starts a new count, so an agent's count starts over at every step.
+- **Only when I reset it**: never starts over on its own.
+
+**Reset total now** (in that menu and the tray menu) sets it to zero at any time. With Strata the count uses Strata's own running total of output tokens, so short requests that start and finish between two updates are still counted.
 
 Only one copy runs at a time. Settings are saved in `%APPDATA%\QwenTokens\config.json`.
 

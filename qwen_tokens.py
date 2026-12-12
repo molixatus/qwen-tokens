@@ -31,13 +31,14 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 POLL_S = 0.5
 NAME_RETRY_S = 10
 FIND_EVERY_S = 30  # background auto-find interval
 FORGET_AFTER_S = 30  # an auto-found server that stays offline this long is dropped
 START_TIMEOUT_S = 600  # how long a launcher waits for /health
-IDLE_RESET_S = 20  # "each turn" mode: a new request after this much idle starts a new count
+CHAT_REUSE = 0.9  # a request that reuses less than this share of the last prompt from cache is a new chat
+# (the next step of the same chat reuses all of it; a new chat shares at most the system prompt)
 BAR_W, BAR_H = 60, 8
 # probed when the listening ports can't be listed (non-Windows)
 COMMON_PORTS = [*range(8000, 8100), *range(5000, 5011), 1234, 3000, 7860, 9000, 9090, 10000, 11434]
@@ -72,7 +73,7 @@ DEFAULTS = {
     "opacity": 0.95,
     "topmost": True,
     "visible": True,
-    "total_reset": "request",  # "request": every request to the server; "turn": after IDLE_RESET_S idle
+    "total_resets": "chat",  # "chat": when a new chat starts; "request": every request; "manual": only on demand
 }
 
 
@@ -81,6 +82,7 @@ def load_config() -> dict:
     try:
         with open(CONFIG_FILE, encoding="utf-8") as f:
             stored = json.load(f)
+        stored.pop("total_reset", None)  # 1.0-1.2 defaulted to per-request counts, which reset at every agent step
         if "servers" not in stored and stored.get("server_url"):  # 1.0 config
             stored["servers"] = [stored["server_url"]]
         stored.pop("server_url", None)
@@ -88,6 +90,8 @@ def load_config() -> dict:
     except (OSError, ValueError):
         pass
     cfg["servers"] = list(dict.fromkeys(u for u in (normalize_url(s) for s in cfg.get("servers") or []) if u))
+    if cfg.get("total_resets") not in ("chat", "request", "manual"):
+        cfg["total_resets"] = "chat"
     cfg["launchers"] = [lch for lch in cfg.get("launchers") or [] if isinstance(lch, dict) and lch.get("command")]
     return cfg
 
@@ -463,7 +467,7 @@ class Launchers:
 class Poller:
     """Polls one llama-server's /slots and derives live rates from what changed."""
 
-    def __init__(self, url: str, reset_mode: str = "request"):
+    def __init__(self, url: str, reset_mode: str = "chat"):
         self.url = url
         self.name = ""
         self._name_at = 0.0
@@ -478,14 +482,17 @@ class Poller:
         self.error = ""
         self._fails = 0
         self.reset_mode = reset_mode
+        self._strata_base = None  # Strata: its output-token counter when the current count began
+        self._strata_start = 0  # Strata: its output-token counter when the current request began
+        self._pending = False  # a new request whose chat (same or new) isn't known yet
+        self._prev_prompt = 0  # prompt tokens of the last request
+        self._reset_now = False  # "Reset total now" was clicked
         self.total = 0  # output tokens for the current prompt
-        self._base = 0  # finished requests' output in this turn ("turn" mode)
+        self._base = 0  # finished requests' output in this chat
         self._cur_task = None
         self._cur_decoded = 0
-        self._last_busy = 0.0
         self.kind = ""  # "llama" | "strata", learned from /health
         self.loaded = True  # Strata: is the model in memory
-        self._strata_task = 0
         self._strata_prev = (False, 0, 0)  # (busy, generated, prompt_tokens)
         self.lock = threading.Lock()
         self._stop = threading.Event()
@@ -525,9 +532,27 @@ class Poller:
         busy = state in ("reading", "generating")
         gen = int(live.get("generated") or 0)
         prompt = int(live.get("prompt_tokens") or 0)
+        # Strata's running total of output tokens from finished requests: counting from it catches every request,
+        # even short ones that start and finish between two polls
+        done_out = int((m.get("totals") or {}).get("output_tokens") or 0)
         was_busy, prev_gen, prev_prompt = self._strata_prev
-        if busy and (not was_busy or gen < prev_gen or (prompt and prompt != prev_prompt and gen <= prev_gen)):
-            self._strata_task += 1  # a new request
+        new_request = busy and (not was_busy or gen < prev_gen or (prompt and prompt != prev_prompt and gen <= prev_gen))
+        finished = (m.get("requests") or [{}])[0] or {}  # newest first
+        if self._strata_base is None or done_out < self._strata_base:  # first look, or Strata restarted
+            self._strata_base = done_out
+        if new_request:
+            self._strata_start, self._pending = done_out, True
+            if self.reset_mode == "request":
+                self._strata_base = done_out
+            self._prev_prompt = int(finished.get("prompt_tokens") or self._prev_prompt or 0)
+        if self._pending and (state == "generating" or not busy):
+            # the request's cache reuse is known once it starts writing, or from its record once it's done
+            src = live if busy else finished
+            if self.reset_mode == "chat" and self._new_chat(int(src.get("reused") or 0)):
+                self._strata_base = self._strata_start
+            self._pending = False
+        if self._reset_now:
+            self._strata_base, self._reset_now = done_out, False
         self._strata_prev = (busy, gen, prompt)
         if not self.name and now - self._name_at > NAME_RETRY_S:
             self._name_at = now
@@ -541,10 +566,9 @@ class Poller:
             read, total = live.get("prompt_read"), live.get("prompt_total")
             if live.get("prefill_tok_s_mean"):  # Strata's own prompt-reading speed (what its Monitor shows)
                 self.pp_rate = float(live["prefill_tok_s_mean"])
+            self.total = max(0, done_out - self._strata_base + (gen if busy else 0))
             if busy:
                 self.used = (int(total or prompt) if state == "reading" else prompt) + gen
-                self._count(self._strata_task, gen, now)
-                self._last_busy = now
 
     def poll_once(self) -> None:
         if not self.kind:
@@ -574,7 +598,7 @@ class Poller:
                 self.name = name
 
         busy_any = False
-        best = None  # (n_ctx, used, task, decoded) of the slot to report
+        best = None  # (n_ctx, used, task, decoded, prompt, prompt read) of the slot to report
         for s in slots:
             sid = s.get("id", 0)
             task = s.get("id_task", -1)
@@ -599,7 +623,7 @@ class Poller:
                 self.prev[sid] = (task, decoded, p_done, now, now)
 
             used = p_total + decoded
-            entry = (s.get("n_ctx", 0), used, task, decoded)
+            entry = (s.get("n_ctx", 0), used, task, decoded, p_total, p_done)
             if processing:
                 if not busy_any or used > best[1]:
                     best = entry
@@ -613,16 +637,31 @@ class Poller:
                 self.ctx = best[0]
                 if best[1] > 0:
                     self.used = best[1]
-            if busy_any and best:
-                self._count(best[2], best[3], now)
-                self._last_busy = now
+            if self._reset_now:
+                self._base, self._cur_decoded, self._reset_now = 0, 0, False
+                self.total = 0
+            if best and (busy_any or best[2] == self._cur_task):  # also the last tokens of a request that just ended
+                self._count(best[2], best[3], best[4], best[5])
 
-    def _count(self, task, decoded: int, now: float) -> None:
-        """Running output total for the current prompt (caller holds the lock)."""
+    def _new_chat(self, reused: int) -> bool:
+        """A request that doesn't reuse most of the last prompt from cache belongs to a different chat."""
+        return self._prev_prompt > 0 and reused < CHAT_REUSE * self._prev_prompt
+
+    def _count(self, task, decoded: int, prompt: int, prompt_read: int) -> None:
+        """Running output total for the current chat (caller holds the lock)."""
         if task != self._cur_task:
-            new_turn = self.reset_mode == "request" or now - self._last_busy > IDLE_RESET_S
-            self._base = 0 if new_turn else self._base + self._cur_decoded
+            if self._cur_task is not None:
+                self._base += self._cur_decoded
+            if self.reset_mode == "request":
+                self._base = 0
+            self._pending = self._cur_task is not None and self.reset_mode == "chat"
             self._cur_task, self._cur_decoded = task, 0
+        if self._pending and decoded > 0:  # the prompt is read: what wasn't read again came from cache
+            if self._new_chat(prompt - prompt_read):
+                self._base = 0
+            self._pending = False
+        if decoded > 0 or not self._pending:
+            self._prev_prompt = prompt
         self._cur_decoded = max(self._cur_decoded, decoded)
         self.total = self._base + self._cur_decoded
 
@@ -689,6 +728,7 @@ class Tray:
                 Menu.SEPARATOR,
                 Item("Servers & launchers…", do(self.m.open_servers)),
                 Item("Find servers now", do(lambda: self.m.auto_find(report=True))),
+                Item("Reset token total now", do(self.m.reset_totals)),
                 Menu.SEPARATOR,
                 Item("Compact", do(lambda: self.m.toggle_compact(flip=True)), checked=lambda _i: bool(cfg["compact"])),
                 Item("Always on top", do(self.m.flip_topmost), checked=lambda _i: bool(cfg["topmost"])),
@@ -1206,7 +1246,7 @@ class Meter:
         self.compact_var = tk.BooleanVar(value=bool(cfg["compact"]))
         self.startup_var = tk.BooleanVar(value=startup_enabled())
         self.opacity_var = tk.DoubleVar(value=float(cfg["opacity"]))
-        self.reset_var = tk.StringVar(value=cfg["total_reset"])
+        self.reset_var = tk.StringVar(value=cfg["total_resets"])
         self.menu = tk.Menu(self.root, tearoff=0)
         self.bind_bar(self.root)
         self.bind_bar(self.rows)
@@ -1237,7 +1277,7 @@ class Meter:
                 self.row_widgets.pop(url).destroy()
         for url in urls:
             if url not in self.pollers:
-                self.pollers[url] = Poller(url, self.cfg["total_reset"]).start()
+                self.pollers[url] = Poller(url, self.cfg["total_resets"]).start()
                 row = Row(self, url)
                 for w in row.widgets:
                     if w is not row.btn:
@@ -1367,10 +1407,12 @@ class Meter:
             op.add_radiobutton(label=f"{int(v * 100)}%", value=v, variable=self.opacity_var, command=self.set_opacity)
         m.add_cascade(label="Opacity", menu=op)
         rs = tk.Menu(m, tearoff=0)
-        rs.add_radiobutton(label="Every request", value="request", variable=self.reset_var, command=self.set_reset)
-        rs.add_radiobutton(
-            label=f"Every turn (after {IDLE_RESET_S}s idle)", value="turn", variable=self.reset_var, command=self.set_reset
-        )
+        self.reset_var.set(self.cfg["total_resets"])
+        for value, label in (("chat", "When a new chat starts"), ("request", "Every request (each agent step)"),
+                             ("manual", "Only when I reset it")):
+            rs.add_radiobutton(label=label, value=value, variable=self.reset_var, command=self.set_reset)
+        rs.add_separator()
+        rs.add_command(label="Reset total now", command=self.reset_totals)
         m.add_cascade(label="Reset token total", menu=rs)
         m.add_command(label="Hide bar (keep in tray)", command=lambda: self.set_visible(False))
         m.add_separator()
@@ -1414,11 +1456,16 @@ class Meter:
         self.save()
 
     def set_reset(self) -> None:
-        self.cfg["total_reset"] = self.reset_var.get()
+        self.cfg["total_resets"] = self.reset_var.get()
         for p in self.pollers.values():
             with p.lock:
-                p.reset_mode = self.cfg["total_reset"]
+                p.reset_mode = self.cfg["total_resets"]
         self.save()
+
+    def reset_totals(self) -> None:
+        for p in self.pollers.values():
+            with p.lock:
+                p._reset_now, p.total = True, 0
 
     def set_visible(self, visible: bool) -> None:
         if not visible and not self.tray.ok:
