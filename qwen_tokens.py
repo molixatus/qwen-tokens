@@ -1,13 +1,14 @@
-"""Qwen Tokens: a small always-on-top token meter for local llama.cpp servers.
+"""Qwen Tokens: a small always-on-top token meter (and launcher) for local llama.cpp servers.
 
-    ● 48.8 tok/s · 1.2K tok · 687 ppts | 39.4K / 131.1K [=====     ]
+    ● Qwen4-35B-A3B :8080   48.8 tok/s · 1.2K tok · 687 ppts | 39.4K / 131.1K [=====     ]  ■
 
   tok/s       output tokens per second (live while generating, last value when idle)
   tok         output tokens generated for the current prompt (resets on each new prompt)
   ppts        prompt tokens processed per second
   used / ctx  context used by the latest request, out of the server's n_ctx
+  ▶ / ■       start / stop the server (launchers start it; stop works on any local server)
 
-Watches one or more llama-servers (one row each) and can find them by itself.
+Finds running llama-servers by itself and shows one row per server.
 Drag to move. Double-click to toggle compact. Right-click (bar or tray icon) for settings.
 Usage: qwen_tokens [--url http://127.0.0.1:8080 [--url ...]]
 """
@@ -29,10 +30,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.1.0"
-DEFAULT_URL = "http://127.0.0.1:8080"
+VERSION = "1.2.0"
 POLL_S = 0.5
 NAME_RETRY_S = 10
+FIND_EVERY_S = 30  # background auto-find interval
+FORGET_AFTER_S = 30  # an auto-found server that stays offline this long is dropped
+START_TIMEOUT_S = 600  # how long a launcher waits for /health
 IDLE_RESET_S = 20  # "each turn" mode: a new request after this much idle starts a new count
 BAR_W, BAR_H = 60, 8
 # probed when the listening ports can't be listed (non-Windows)
@@ -40,6 +43,8 @@ COMMON_PORTS = [*range(8000, 8100), *range(5000, 5011), 1234, 3000, 7860, 9000, 
 
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), APP_ID)
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+LOG_DIR = os.path.join(CONFIG_DIR, "logs")
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 BG = "#111214"
 FG = "#e6e6e6"
@@ -57,8 +62,9 @@ FONT_SMALL = ("Segoe UI", 9)
 # --------------------------------------------------------------------------- config
 
 DEFAULTS = {
-    "servers": [DEFAULT_URL],
-    "auto_find": True,  # at startup, add any llama-servers found running
+    "servers": [],  # pinned servers (always shown); running ones are also found automatically
+    "launchers": [],  # [{name, command, cwd}]
+    "auto_find": True,
     "x": None,
     "y": None,
     "compact": False,
@@ -70,7 +76,7 @@ DEFAULTS = {
 
 
 def load_config() -> dict:
-    cfg = dict(DEFAULTS)
+    cfg = json.loads(json.dumps(DEFAULTS))
     try:
         with open(CONFIG_FILE, encoding="utf-8") as f:
             stored = json.load(f)
@@ -80,7 +86,8 @@ def load_config() -> dict:
         cfg.update(stored)
     except (OSError, ValueError):
         pass
-    cfg["servers"] = [u for u in (normalize_url(s) for s in cfg.get("servers") or []) if u] or [DEFAULT_URL]
+    cfg["servers"] = list(dict.fromkeys(u for u in (normalize_url(s) for s in cfg.get("servers") or []) if u))
+    cfg["launchers"] = [lch for lch in cfg.get("launchers") or [] if isinstance(lch, dict) and lch.get("command")]
     return cfg
 
 
@@ -144,6 +151,16 @@ def set_startup(enabled: bool) -> None:
                 pass
 
 
+def run_quiet(args: list[str], timeout: float = 10) -> str:
+    """Runs a console command with no window and returns its output ('' on failure)."""
+    try:
+        return subprocess.run(
+            args, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW,
+        ).stdout
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 # --------------------------------------------------------------------------- servers
 
 def fmt_k(n: float) -> str:
@@ -154,15 +171,19 @@ def normalize_url(url: str) -> str:
     url = (url or "").strip().rstrip("/")
     if url and "://" not in url:
         url = "http://" + url
-    for suffix in ("/slots", "/v1"):
+    for suffix in ("/slots", "/v1", "/health"):
         if url.endswith(suffix):
             url = url[: -len(suffix)]
-    return url
+    return url.replace("://localhost:", "://127.0.0.1:")
 
 
 def port_of(url: str) -> str:
     m = re.search(r":(\d+)$", url)
     return f":{m.group(1)}" if m else url.split("://")[-1]
+
+
+def is_local(url: str) -> bool:
+    return bool(re.match(r"https?://(127\.0\.0\.1|localhost|\[::1\])(:|$)", url))
 
 
 def fetch_json(url: str, timeout: float):
@@ -182,7 +203,11 @@ def model_name(url: str, timeout: float = 2) -> str:
             name = data["data"][0].get("id", "")
         elif data.get("models"):
             name = data["models"][0].get("name") or data["models"][0].get("model", "")
-    name = re.split(r"[\\/]", name)[-1]
+    return short_model(name)
+
+
+def short_model(name: str) -> str:
+    name = re.split(r"[\\/]", (name or "").strip('"'))[-1]
     name = re.sub(r"\.gguf$", "", name, flags=re.I)
     name = re.sub(r"-\d{5}-of-\d{5}$", "", name)
     return name[:28]
@@ -192,30 +217,46 @@ def is_llama_slots(data) -> bool:
     return isinstance(data, list) and bool(data) and isinstance(data[0], dict) and "n_ctx" in data[0]
 
 
-def listening_ports() -> list[int]:
-    """Local TCP ports in LISTENING state (Windows: netstat). Empty if they can't be listed."""
+def listening() -> dict[int, int]:
+    """Local TCP ports in LISTENING state -> owning PID (Windows: netstat). Empty if unavailable."""
     if sys.platform != "win32":
-        return []
-    try:
-        out = subprocess.run(
-            ["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=5,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        ).stdout
-    except Exception:  # noqa: BLE001
-        return []
-    ports = set()
-    for line in out.splitlines():
+        return {}
+    ports: dict[int, int] = {}
+    for line in run_quiet(["netstat", "-ano", "-p", "TCP"], 5).splitlines():
         parts = line.split()
-        if len(parts) >= 4 and parts[0] == "TCP" and parts[3] == "LISTENING":
+        if len(parts) >= 5 and parts[0] == "TCP" and parts[3] == "LISTENING":
             addr, _, port = parts[1].rpartition(":")
-            if addr in ("127.0.0.1", "0.0.0.0", "[::]", "[::1]") and port.isdigit():
-                ports.add(int(port))
-    return sorted(ports)
+            if addr in ("127.0.0.1", "0.0.0.0", "[::]", "[::1]") and port.isdigit() and parts[4].isdigit():
+                ports[int(port)] = int(parts[4])
+    return ports
+
+
+def pid_for(url: str) -> int | None:
+    m = re.search(r":(\d+)$", url)
+    return listening().get(int(m.group(1))) if m and is_local(url) else None
+
+
+def process_command_line(pid: int) -> str:
+    if sys.platform != "win32":
+        return ""
+    out = run_quiet(["powershell", "-NoProfile", "-Command",
+                     f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine"], 15)
+    return out.strip()
+
+
+def kill_tree(pid: int) -> bool:
+    if sys.platform == "win32":
+        return "SUCCESS" in run_quiet(["taskkill", "/PID", str(int(pid)), "/T", "/F"], 15).upper()
+    try:
+        os.kill(pid, 9)
+        return True
+    except OSError:
+        return False
 
 
 def find_servers() -> list[dict]:
     """Finds llama-servers on this machine: [{url, name, slots, ctx}], sorted by port."""
-    ports = listening_ports() or COMMON_PORTS
+    ports = sorted(listening()) or COMMON_PORTS
 
     def probe(port: int):
         url = f"http://127.0.0.1:{port}"
@@ -244,6 +285,126 @@ def check_server(url: str) -> str:
     return f"✓ {name or 'llama-server'}: {len(data)} slot(s), context {fmt_k(data[0].get('n_ctx', 0))}"
 
 
+def health_ok(url: str) -> bool:
+    try:
+        return fetch_json(f"{url}/health", 2).get("status") == "ok"
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# --------------------------------------------------------------------------- launchers
+
+def launcher_url(command: str) -> str:
+    """The URL a llama-server command line will listen on (--host/--port, defaults 127.0.0.1:8080)."""
+    port = re.search(r"(?:--port|-port)[\s=]+(\d+)", command)
+    host = re.search(r"--host[\s=]+\"?([^\s\"]+)", command)
+    h = host.group(1) if host else "127.0.0.1"
+    if h in ("0.0.0.0", "localhost", "::", "[::]"):
+        h = "127.0.0.1"
+    return f"http://{h}:{port.group(1) if port else 8080}"
+
+
+def launcher_name(command: str) -> str:
+    alias = re.search(r"(?:--alias|-a)[\s=]+\"?([^\s\"]+)", command)
+    model = re.search(r"(?:-m|--model)[\s=]+(\"[^\"]+\"|\S+)", command)
+    return short_model(alias.group(1) if alias else model.group(1) if model else "") or "llama-server"
+
+
+def safe_name(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "server"
+
+
+class Launchers:
+    """Starts and stops servers; reports progress through the meter's command queue."""
+
+    def __init__(self, meter: "Meter"):
+        self.m = meter
+        self.state: dict[str, str] = {}  # url -> "starting" | "stopping"
+        self.started_at: dict[str, float] = {}
+        self.procs: dict[str, subprocess.Popen] = {}
+
+    def for_url(self, url: str) -> dict | None:
+        for lch in self.m.cfg["launchers"]:
+            if launcher_url(lch["command"]) == url:
+                return lch
+        return None
+
+    def busy(self, url: str) -> str:
+        return self.state.get(url, "")
+
+    def log_path(self, lch: dict) -> str:
+        return os.path.join(LOG_DIR, f"{safe_name(lch.get('name') or launcher_name(lch['command']))}.log")
+
+    def start(self, lch: dict) -> None:
+        url = launcher_url(lch["command"])
+        name = lch.get("name") or launcher_name(lch["command"])
+        if self.state.get(url):
+            return
+        self.state[url] = "starting"
+        self.started_at[url] = time.monotonic()
+        self.m.ensure_row(url)
+        log = self.log_path(lch)
+
+        def work():
+            if health_ok(url):
+                self.done(url, f"{name} is already running on {port_of(url)}.")
+                return
+            try:
+                os.makedirs(LOG_DIR, exist_ok=True)
+                logf = open(log, "w", encoding="utf-8", errors="replace")
+                proc = subprocess.Popen(
+                    lch["command"], cwd=lch.get("cwd") or None, stdin=subprocess.DEVNULL, stdout=logf,
+                    stderr=subprocess.STDOUT,
+                    creationflags=NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                )
+            except Exception as e:  # noqa: BLE001
+                self.done(url, f"{name} didn't start: {e}")
+                return
+            self.procs[url] = proc
+            deadline = time.monotonic() + START_TIMEOUT_S
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    self.done(url, f"{name} stopped while loading (exit {proc.returncode}). Log: {log}")
+                    return
+                if health_ok(url):
+                    self.done(url, f"{name} is ready on {port_of(url)}.")
+                    return
+                time.sleep(2)
+            self.done(url, f"{name} is still loading after {START_TIMEOUT_S // 60} minutes. Log: {log}")
+
+        threading.Thread(target=work, daemon=True).start()
+        self.m.tray.refresh()
+
+    def stop(self, url: str) -> None:
+        if self.state.get(url):
+            return
+        lch = self.for_url(url)
+        name = (lch.get("name") if lch else "") or self.m.display_name(url)
+        self.state[url] = "stopping"
+
+        def work():
+            pid = pid_for(url)
+            proc = self.procs.pop(url, None)
+            killed = kill_tree(pid) if pid else False
+            if proc and proc.poll() is None:
+                killed = kill_tree(proc.pid) or killed
+            self.done(url, f"{name} stopped; its RAM and VRAM are free." if killed else f"{name} wasn't running.")
+
+        threading.Thread(target=work, daemon=True).start()
+        self.m.tray.refresh()
+
+    def done(self, url: str, message: str) -> None:
+        def finish():
+            self.state.pop(url, None)
+            self.started_at.pop(url, None)
+            self.m.tray.notify(message)
+            self.m.tray.refresh()
+
+        self.m.commands.put(finish)
+
+
+# --------------------------------------------------------------------------- polling
+
 class Poller:
     """Polls one llama-server's /slots and derives live rates from what changed."""
 
@@ -258,6 +419,7 @@ class Poller:
         self.ctx = 0
         self.busy = False
         self.up = False
+        self.down_since = time.monotonic()
         self.error = ""
         self._fails = 0
         self.reset_mode = reset_mode
@@ -274,6 +436,7 @@ class Poller:
             return {
                 "url": self.url, "name": self.name, "up": self.up, "busy": self.busy, "total": self.total,
                 "out_rate": self.out_rate, "pp_rate": self.pp_rate, "used": self.used, "ctx": self.ctx,
+                "down_since": self.down_since,
             }
 
     def poll_once(self) -> None:
@@ -282,18 +445,26 @@ class Poller:
             if not isinstance(slots, list):
                 raise ValueError("unexpected /slots response")
         except Exception as e:  # noqa: BLE001
-            # a busy server can be slow to answer: only call it offline after a few misses in a row
+            # a busy server can be slow to answer: only call it offline after a few misses in a row,
+            # unless the connection was refused, which means nothing is listening any more
             self._fails += 1
-            if self._fails >= 3 or not self.up:
+            refused = isinstance(getattr(e, "reason", e), ConnectionRefusedError)
+            if refused or self._fails >= 3 or not self.up:
                 with self.lock:
+                    if self.up:
+                        self.down_since = time.monotonic()
                     self.up, self.busy, self.error = False, False, str(e)
+                    self.name = ""  # another model may come up on this port
+                    self._name_at = 0.0
             return
         self._fails = 0
 
         now = time.monotonic()
         if not self.name and now - self._name_at > NAME_RETRY_S:
             self._name_at = now
-            self.name = model_name(self.url)
+            name = model_name(self.url)
+            with self.lock:
+                self.name = name
 
         busy_any = False
         best = None  # (n_ctx, used, task, decoded) of the slot to report
@@ -399,21 +570,30 @@ class Tray:
             return lambda _icon=None, _item=None: self.m.commands.put(fn)
 
         cfg = self.m.cfg
-        menu = Menu(
-            Item("Show bar", do(lambda: self.m.set_visible(not cfg["visible"])),
-                 checked=lambda _i: bool(cfg["visible"]), default=True),
-            Item("Servers…", do(self.m.open_servers)),
-            Item("Find servers now", do(lambda: self.m.auto_find(report=True))),
-            Menu.SEPARATOR,
-            Item("Compact", do(lambda: self.m.toggle_compact(flip=True)), checked=lambda _i: bool(cfg["compact"])),
-            Item("Always on top", do(self.m.flip_topmost), checked=lambda _i: bool(cfg["topmost"])),
-            Item("Start with Windows", do(self.m.flip_startup), checked=lambda _i: startup_enabled(),
-                 visible=sys.platform == "win32"),
-            Menu.SEPARATOR,
-            Item("Quit", do(self.m.quit)),
-        )
+
+        def items():
+            out = [
+                Item("Show bar", do(lambda: self.m.set_visible(not cfg["visible"])),
+                     checked=lambda _i: bool(cfg["visible"]), default=True),
+            ]
+            for row in self.m.server_actions():  # (label, fn) per server/launcher
+                out.append(Item(row[0], do(row[1]), enabled=row[2]))
+            out += [
+                Menu.SEPARATOR,
+                Item("Servers & launchers…", do(self.m.open_servers)),
+                Item("Find servers now", do(lambda: self.m.auto_find(report=True))),
+                Menu.SEPARATOR,
+                Item("Compact", do(lambda: self.m.toggle_compact(flip=True)), checked=lambda _i: bool(cfg["compact"])),
+                Item("Always on top", do(self.m.flip_topmost), checked=lambda _i: bool(cfg["topmost"])),
+                Item("Start with Windows", do(self.m.flip_startup), checked=lambda _i: startup_enabled(),
+                     visible=sys.platform == "win32"),
+                Menu.SEPARATOR,
+                Item("Quit", do(self.m.quit)),
+            ]
+            return out
+
         self._images = {True: draw_icon(64, True), False: draw_icon(64, False)}
-        self.icon = pystray.Icon(APP_ID, self._images[False], APP_NAME, menu)
+        self.icon = pystray.Icon(APP_ID, self._images[False], APP_NAME, Menu(items))
         self.icon.run_detached()
         self.ok = True
 
@@ -430,20 +610,23 @@ class Tray:
     def notify(self, text: str) -> None:
         if self.icon:
             try:
-                self.icon.notify(text, APP_NAME)
+                self.icon.notify(text[:250], APP_NAME)
             except Exception:  # noqa: BLE001 - notifications are best-effort
                 pass
 
     def refresh(self) -> None:
         if self.icon:
-            self.icon.update_menu()
+            try:
+                self.icon.update_menu()
+            except Exception:  # noqa: BLE001
+                pass
 
     def stop(self) -> None:
         if self.icon:
             self.icon.stop()
 
 
-# --------------------------------------------------------------------------- servers dialog
+# --------------------------------------------------------------------------- dialogs
 
 def styled_button(parent, text, cmd, primary=False):
     return tk.Button(
@@ -453,100 +636,209 @@ def styled_button(parent, text, cmd, primary=False):
     )
 
 
+def styled_entry(parent, var):
+    return tk.Entry(
+        parent, textvariable=var, font=FONT_DIM, bg=BAR_BG, fg=FG, insertbackground=FG, relief="flat",
+        highlightthickness=1, highlightcolor=GREEN, highlightbackground=SEP,
+    )
+
+
+def styled_listbox(parent, height):
+    return tk.Listbox(
+        parent, height=height, width=64, font=FONT_DIM, bg=BAR_BG, fg=FG, selectbackground=SEP, selectforeground=FG,
+        relief="flat", highlightthickness=1, highlightcolor=GREEN, highlightbackground=SEP, activestyle="none",
+        exportselection=False,
+    )
+
+
+def new_window(meter: "Meter", title: str) -> tk.Toplevel:
+    """A centered, always-in-front window that doesn't block the bar."""
+    w = tk.Toplevel(meter.root)
+    w.title(f"{APP_NAME}: {title}")
+    w.configure(bg=BG, padx=16, pady=14)
+    w.resizable(False, False)
+    w.attributes("-topmost", True)
+    try:
+        from PIL import ImageTk
+
+        w._icon = ImageTk.PhotoImage(draw_icon(32))  # keep a reference on the window
+        w.iconphoto(False, w._icon)
+    except Exception:  # noqa: BLE001 - Pillow is optional
+        pass
+    return w
+
+
+def show_window(w: tk.Toplevel, focus=None) -> None:
+    w.update_idletasks()
+    sw, sh = w.winfo_screenwidth(), w.winfo_screenheight()
+    w.geometry(f"+{(sw - w.winfo_reqwidth()) // 2}+{(sh - w.winfo_reqheight()) // 3}")
+    w.deiconify()
+    w.lift()
+    w.focus_force()
+    if focus is not None:
+        focus.focus_set()
+
+
+def window_alive(w) -> bool:
+    try:
+        return bool(w.winfo_exists())
+    except tk.TclError:
+        return False
+
+
+class LauncherDialog:
+    """Add or edit one launcher: a name and the command line that starts the server."""
+
+    def __init__(self, parent: "ServersDialog", launcher: dict | None):
+        self.parent = parent
+        self.original = launcher
+        self.win = w = new_window(parent.m, "launcher")
+        lch = launcher or {"name": "", "command": "", "cwd": ""}
+
+        tk.Label(w, text="Name", bg=BG, fg=DIM, font=FONT_SMALL).grid(row=0, column=0, sticky="w")
+        self.name = tk.StringVar(value=lch.get("name", ""))
+        styled_entry(w, self.name).grid(row=1, column=0, columnspan=2, sticky="we", ipady=4, pady=(2, 8))
+
+        tk.Label(w, text="Command line (the llama-server command that starts it)", bg=BG, fg=DIM,
+                 font=FONT_SMALL).grid(row=2, column=0, columnspan=2, sticky="w")
+        self.cmd = tk.Text(w, width=70, height=7, font=("Consolas", 9), bg=BAR_BG, fg=FG, insertbackground=FG,
+                           relief="flat", wrap="char", highlightthickness=1, highlightcolor=GREEN,
+                           highlightbackground=SEP)
+        self.cmd.insert("1.0", lch.get("command", ""))
+        self.cmd.grid(row=3, column=0, columnspan=2, sticky="we", pady=(2, 8))
+
+        tk.Label(w, text="Working folder (optional)", bg=BG, fg=DIM, font=FONT_SMALL).grid(
+            row=4, column=0, sticky="w")
+        self.cwd = tk.StringVar(value=lch.get("cwd", ""))
+        styled_entry(w, self.cwd).grid(row=5, column=0, columnspan=2, sticky="we", ipady=4, pady=(2, 8))
+
+        self.info = tk.Label(w, text="", bg=BG, fg=DIM, font=FONT_SMALL, anchor="w", justify="left", wraplength=480)
+        self.info.grid(row=6, column=0, columnspan=2, sticky="we", pady=(0, 10))
+        self.cmd.bind("<KeyRelease>", lambda _e: self.describe())
+        self.describe()
+
+        btns = tk.Frame(w, bg=BG)
+        btns.grid(row=7, column=0, columnspan=2, sticky="e")
+        styled_button(btns, "Cancel", w.destroy).pack(side="left")
+        styled_button(btns, "Save", self.save, primary=True).pack(side="left", padx=(6, 0))
+        w.bind("<Escape>", lambda _e: w.destroy())
+        show_window(w, self.cmd)
+
+    def command(self) -> str:
+        return " ".join(self.cmd.get("1.0", "end").split())
+
+    def describe(self) -> None:
+        c = self.command()
+        if c:
+            self.info.config(text=f"Will serve {launcher_url(c)} · model {launcher_name(c)}", fg=DIM)
+
+    def save(self) -> None:
+        c = self.command()
+        if not c:
+            self.info.config(text="✗ Enter the command line.", fg=RED)
+            return
+        lch = {"name": self.name.get().strip() or launcher_name(c), "command": c, "cwd": self.cwd.get().strip()}
+        self.parent.put_launcher(self.original, lch)
+        self.win.destroy()
+
+
 class ServersDialog:
-    """Centered, in-front window to manage the watched servers. Doesn't block the bar."""
+    """Manage watched servers and launchers. Doesn't block the bar."""
 
     def __init__(self, meter: "Meter"):
         self.m = meter
         self.urls: list[str] = list(meter.cfg["servers"])
-        self.labels: dict[str, str] = {}  # url -> status text shown in the list
-        self.win = w = tk.Toplevel(meter.root)
-        w.title(f"{APP_NAME}: servers")
-        w.configure(bg=BG, padx=16, pady=14)
-        w.resizable(False, False)
-        w.attributes("-topmost", True)
-        try:
-            from PIL import ImageTk
+        self.launchers: list[dict] = [dict(lch) for lch in meter.cfg["launchers"]]
+        self.labels: dict[str, str] = {}
+        self.win = w = new_window(meter, "servers & launchers")
 
-            self._icon = ImageTk.PhotoImage(draw_icon(32))
-            w.iconphoto(False, self._icon)
-        except Exception:  # noqa: BLE001 - Pillow is optional
-            pass
-
-        tk.Label(w, text="llama-servers to watch", bg=BG, fg=FG, font=FONT).grid(row=0, column=0, columnspan=4, sticky="w")
-        self.listbox = tk.Listbox(
-            w, height=5, width=56, font=FONT_DIM, bg=BAR_BG, fg=FG, selectbackground=SEP, selectforeground=FG,
-            relief="flat", highlightthickness=1, highlightcolor=GREEN, highlightbackground=SEP, activestyle="none",
-        )
-        self.listbox.grid(row=1, column=0, columnspan=4, sticky="we", pady=(6, 6))
-
-        row2 = tk.Frame(w, bg=BG)
-        row2.grid(row=2, column=0, columnspan=4, sticky="we")
-        styled_button(row2, "Auto-find", self.auto_find, primary=True).pack(side="left")
-        styled_button(row2, "Test", self.test).pack(side="left", padx=(6, 0))
-        styled_button(row2, "Remove", self.remove).pack(side="left", padx=(6, 0))
-
-        tk.Label(w, text="Add a server by URL", bg=BG, fg=DIM, font=FONT_SMALL).grid(
-            row=3, column=0, columnspan=4, sticky="w", pady=(12, 0))
+        # --- servers
+        tk.Label(w, text="Servers", bg=BG, fg=FG, font=FONT).grid(row=0, column=0, sticky="w")
+        tk.Label(w, text="Running servers are found automatically; servers listed here are always shown.",
+                 bg=BG, fg=DIM, font=FONT_SMALL).grid(row=1, column=0, sticky="w")
+        self.slist = styled_listbox(w, 4)
+        self.slist.grid(row=2, column=0, sticky="we", pady=(6, 6))
+        r = tk.Frame(w, bg=BG)
+        r.grid(row=3, column=0, sticky="we")
+        styled_button(r, "Auto-find", self.auto_find, primary=True).pack(side="left")
+        styled_button(r, "Test", self.test).pack(side="left", padx=(6, 0))
+        styled_button(r, "Remove", self.remove_server).pack(side="left", padx=(6, 0))
         self.var = tk.StringVar()
-        self.entry = tk.Entry(
-            w, textvariable=self.var, font=FONT_DIM, bg=BAR_BG, fg=FG, insertbackground=FG, relief="flat",
-            highlightthickness=1, highlightcolor=GREEN, highlightbackground=SEP,
-        )
-        self.entry.grid(row=4, column=0, columnspan=3, sticky="we", pady=(4, 0), ipady=4)
-        styled_button(w, "Add", self.add).grid(row=4, column=3, sticky="e", padx=(6, 0), pady=(4, 0))
-        self.entry.bind("<Return>", lambda _e: self.add())
+        e = styled_entry(r, self.var)
+        e.pack(side="left", padx=(16, 0), fill="x", expand=True, ipady=3)
+        e.bind("<Return>", lambda _e: self.add_server())
+        styled_button(r, "Add URL", self.add_server).pack(side="left", padx=(6, 0))
 
-        self.status = tk.Label(w, text="", bg=BG, fg=DIM, font=FONT_SMALL, anchor="w", justify="left", wraplength=420)
-        self.status.grid(row=5, column=0, columnspan=4, sticky="we", pady=(10, 10))
+        # --- launchers
+        tk.Label(w, text="Launchers", bg=BG, fg=FG, font=FONT).grid(row=4, column=0, sticky="w", pady=(16, 0))
+        tk.Label(w, text="Commands that start a server. Each gets ▶ Start / ■ Stop on the bar and in the tray menu.",
+                 bg=BG, fg=DIM, font=FONT_SMALL).grid(row=5, column=0, sticky="w")
+        self.llist = styled_listbox(w, 3)
+        self.llist.grid(row=6, column=0, sticky="we", pady=(6, 6))
+        r2 = tk.Frame(w, bg=BG)
+        r2.grid(row=7, column=0, sticky="we")
+        styled_button(r2, "Copy from running server", self.copy_running, primary=True).pack(side="left")
+        styled_button(r2, "Add…", lambda: LauncherDialog(self, None)).pack(side="left", padx=(6, 0))
+        styled_button(r2, "Edit…", self.edit_launcher).pack(side="left", padx=(6, 0))
+        styled_button(r2, "Remove", self.remove_launcher).pack(side="left", padx=(6, 0))
 
+        self.status = tk.Label(w, text="", bg=BG, fg=DIM, font=FONT_SMALL, anchor="w", justify="left", wraplength=520)
+        self.status.grid(row=8, column=0, sticky="we", pady=(12, 10))
+
+        bottom = tk.Frame(w, bg=BG)
+        bottom.grid(row=9, column=0, sticky="we")
         self.auto_var = tk.BooleanVar(value=bool(meter.cfg["auto_find"]))
         tk.Checkbutton(
-            w, text="Find servers automatically at startup", variable=self.auto_var, bg=BG, fg=DIM,
+            bottom, text="Find running servers automatically", variable=self.auto_var, bg=BG, fg=DIM,
             selectcolor=BAR_BG, activebackground=BG, activeforeground=FG, font=FONT_SMALL,
-        ).grid(row=6, column=0, columnspan=2, sticky="w")
-        styled_button(w, "Cancel", w.destroy).grid(row=6, column=2, sticky="e", padx=(6, 0))
-        styled_button(w, "Save", self.save, primary=True).grid(row=6, column=3, sticky="e", padx=(6, 0))
-        w.grid_columnconfigure(0, weight=1)
+        ).pack(side="left")
+        styled_button(bottom, "Save", self.save, primary=True).pack(side="right")
+        styled_button(bottom, "Cancel", w.destroy).pack(side="right", padx=(0, 6))
         w.bind("<Escape>", lambda _e: w.destroy())
 
-        for p in meter.pollers.values():  # show what we already know
+        for p in meter.pollers.values():
             s = p.snapshot()
-            self.labels[s["url"]] = (f"{s['name'] or 'llama-server'} · ctx {fmt_k(s['ctx'])}" if s["up"] else "offline")
+            if s["up"]:
+                self.labels[s["url"]] = f"{s['name'] or 'llama-server'} · ctx {fmt_k(s['ctx'])}"
         self.render()
-
-        w.update_idletasks()
-        sw, sh = w.winfo_screenwidth(), w.winfo_screenheight()
-        w.geometry(f"+{(sw - w.winfo_reqwidth()) // 2}+{(sh - w.winfo_reqheight()) // 3}")
-        w.deiconify()
-        w.lift()
-        w.focus_force()
-        self.entry.focus_set()
+        show_window(w)
 
     def alive(self) -> bool:
-        try:
-            return bool(self.win.winfo_exists())
-        except tk.TclError:
-            return False
+        return window_alive(self.win)
+
+    def server_rows(self) -> list[str]:
+        """Pinned servers first, then running ones that were found automatically."""
+        extra = [u for u in self.m.row_order() if u not in self.urls]
+        return self.urls + extra
 
     def render(self) -> None:
-        self.listbox.delete(0, "end")
-        for u in self.urls:
-            extra = self.labels.get(u, "")
-            self.listbox.insert("end", f"{u}   {extra}" if extra else u)
-        if not self.urls:
-            self.listbox.insert("end", "(none: use Auto-find or add one below)")
+        self.slist.delete(0, "end")
+        for u in self.server_rows():
+            pinned = "" if u in self.urls else "  (found)"
+            extra = self.labels.get(u, "offline")
+            self.slist.insert("end", f"{u}   {extra}{pinned}")
+        self.llist.delete(0, "end")
+        for lch in self.launchers:
+            self.llist.insert("end", f"{lch.get('name') or launcher_name(lch['command'])}   →  "
+                                     f"{port_of(launcher_url(lch['command']))}")
+        if not self.launchers:
+            self.llist.insert("end", "(none: start your server once, then use Copy from running server)")
 
     def say(self, text: str) -> None:
         if self.alive():
             color = GREEN if text.startswith("✓") else RED if text.startswith("✗") else DIM
             self.status.config(text=text, fg=color)
 
-    def selected(self) -> str | None:
-        sel = self.listbox.curselection()
-        return self.urls[sel[0]] if sel and sel[0] < len(self.urls) else None
+    def selected_server(self) -> str | None:
+        sel = self.slist.curselection()
+        rows = self.server_rows()
+        return rows[sel[0]] if sel and sel[0] < len(rows) else None
 
-    def add(self) -> None:
+    def selected_launcher(self) -> dict | None:
+        sel = self.llist.curselection()
+        return self.launchers[sel[0]] if sel and sel[0] < len(self.launchers) else None
+
+    def add_server(self) -> None:
         url = normalize_url(self.var.get())
         if not url:
             self.say("✗ Type a URL, e.g. http://127.0.0.1:8080")
@@ -557,19 +849,21 @@ class ServersDialog:
         self.render()
         self.test(url)
 
-    def remove(self) -> None:
-        url = self.selected()
-        if url:
+    def remove_server(self) -> None:
+        url = self.selected_server()
+        if not url:
+            self.say("Select a server first.")
+        elif url in self.urls:
             self.urls.remove(url)
             self.render()
-            self.say(f"Removed {url}")
+            self.say(f"Removed {url}. (A running server is still found automatically while it runs.)")
         else:
-            self.say("Select a server in the list first.")
+            self.say("That server was found automatically; it disappears from the list when it stops.")
 
     def test(self, url: str | None = None) -> None:
-        url = url or self.selected()
+        url = url or self.selected_server()
         if not url:
-            self.say("Select a server in the list first.")
+            self.say("Select a server first.")
             return
         self.say(f"Checking {url}…")
 
@@ -577,11 +871,10 @@ class ServersDialog:
             verdict = check_server(url)
 
             def done():
-                if not self.alive():
-                    return
-                self.labels[url] = verdict[2:] if verdict.startswith("✓") else "offline"
-                self.render()
-                self.say(f"{verdict}  ({url})")
+                if self.alive():
+                    self.labels[url] = verdict[2:] if verdict.startswith("✓") else "offline"
+                    self.render()
+                    self.say(f"{verdict}  ({url})")
 
             self.m.commands.put(done)
 
@@ -596,32 +889,74 @@ class ServersDialog:
             def done():
                 if not self.alive():
                     return
+                self.m.add_found(found)
                 if not found:
-                    self.say("✗ No llama-server found. Is it running, with /slots enabled?")
+                    self.say("✗ No llama-server is running. Is it started, with /slots enabled?")
                     return
-                new = 0
                 for r in found:
                     self.labels[r["url"]] = f"{r['name'] or 'llama-server'} · ctx {fmt_k(r['ctx'])}"
-                    if r["url"] not in self.urls:
-                        self.urls.append(r["url"])
-                        new += 1
-                found_urls = {r["url"] for r in found}
-                for u in self.urls:  # mark the ones that didn't answer
-                    if u not in found_urls and u.startswith("http://127.0.0.1"):
-                        self.labels.setdefault(u, "offline")
                 self.render()
                 names = ", ".join(f"{port_of(r['url'])} {r['name']}".strip() for r in found)
-                self.say(f"✓ Found {len(found)}: {names}. {new} added. Remove any you don't want, then Save.")
+                self.say(f"✓ Found {len(found)}: {names}")
 
             self.m.commands.put(done)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def save(self) -> None:
-        if not self.urls:
-            self.say("✗ Keep at least one server.")
+    def copy_running(self) -> None:
+        url = self.selected_server()
+        candidates = [url] if url else [u for u in self.server_rows() if self.labels.get(u, "offline") != "offline"]
+        local = [u for u in candidates if is_local(u)]
+        if not local:
+            self.say("✗ Start the server the way you normally do, then select it under Servers and try again.")
             return
+        url = local[0]
+        self.say(f"Reading the command line of the server on {port_of(url)}…")
+
+        def work():
+            pid = pid_for(url)
+            cmd = process_command_line(pid) if pid else ""
+
+            def done():
+                if not self.alive():
+                    return
+                if not cmd:
+                    self.say(f"✗ Couldn't read the command line of the server on {port_of(url)}.")
+                    return
+                LauncherDialog(self, {"name": launcher_name(cmd), "command": cmd, "cwd": ""})
+                self.say(f"✓ Copied from the server on {port_of(url)}. Check it and press Save.")
+
+            self.m.commands.put(done)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def edit_launcher(self) -> None:
+        lch = self.selected_launcher()
+        if lch:
+            LauncherDialog(self, lch)
+        else:
+            self.say("Select a launcher first.")
+
+    def remove_launcher(self) -> None:
+        lch = self.selected_launcher()
+        if lch:
+            self.launchers.remove(lch)
+            self.render()
+        else:
+            self.say("Select a launcher first.")
+
+    def put_launcher(self, original: dict | None, lch: dict) -> None:
+        if original in self.launchers:
+            self.launchers[self.launchers.index(original)] = lch
+        else:
+            self.launchers.append(lch)
+        if self.alive():
+            self.render()
+            self.say("✓ Launcher saved here. Press Save to apply.")
+
+    def save(self) -> None:
         self.m.cfg["auto_find"] = self.auto_var.get()
+        self.m.cfg["launchers"] = self.launchers
         self.m.set_servers(self.urls)
         self.win.destroy()
 
@@ -629,43 +964,85 @@ class ServersDialog:
 # --------------------------------------------------------------------------- bar rows
 
 class Row:
-    """One server's line on the bar."""
+    """One server's line on the bar. All rows share one grid, so their columns line up."""
 
     def __init__(self, meter: "Meter", url: str):
+        self.m = meter
         self.url = url
-        f = meter.rows  # all rows share one grid, so their columns line up
+        f = meter.rows
         self.dot = tk.Label(f, text="●", bg=BG, fg=DIM, font=FONT_DIM)
-        self.name = tk.Label(f, text="", bg=BG, fg=DIM, font=FONT_SMALL, width=0)
+        self.name = tk.Label(f, text="", bg=BG, fg=DIM, font=FONT_SMALL)
         self.speed = tk.Label(f, text="-- tok/s", bg=BG, fg=DIM, font=FONT)
         self.total = tk.Label(f, text="· 0 tok", bg=BG, fg=DIM, font=FONT_DIM)
         self.pp = tk.Label(f, text="· -- ppts", bg=BG, fg=DIM, font=FONT_DIM)
         self.sep = tk.Label(f, text="|", bg=BG, fg=SEP, font=FONT_DIM)
         self.ctx = tk.Label(f, text="-- / --", bg=BG, fg=DIM, font=FONT_DIM)
         self.bar = tk.Canvas(f, width=BAR_W, height=BAR_H, bg=BG, highlightthickness=0)
-        self.widgets = [self.dot, self.name, self.speed, self.total, self.pp, self.sep, self.ctx, self.bar]
+        self.btn = tk.Label(f, text="", bg=BG, fg=DIM, font=FONT_DIM, cursor="hand2", width=6)
+        self.btn.bind("<Button-1>", self.click)
+        self.btn.bind("<Enter>", lambda _e: self.btn.config(fg=FG))
+        self.btn.bind("<Leave>", lambda _e: self.btn.config(fg=self._btn_fg))
+        self._btn_fg = DIM
+        self._action = None
+        self._armed_until = 0.0
+        self.widgets = [self.dot, self.name, self.speed, self.total, self.pp, self.sep, self.ctx, self.bar, self.btn]
 
-    def layout(self, row: int, show_name: bool, compact: bool) -> None:
+    def layout(self, row: int, compact: bool) -> None:
         for w in self.widgets:
             w.grid_forget()
-        cells = [(self.dot, "w"), (self.name, "w") if show_name else None, (self.speed, "e"), (self.total, "w"),
-                 None if compact else (self.pp, "w"), (self.sep, "w"), (self.ctx, "e"), (self.bar, "w")]
-        col = 0
-        for cell in cells:
+        cells = [(self.dot, "w"), (self.name, "w"), (self.speed, "e"), (self.total, "w"),
+                 None if compact else (self.pp, "w"), (self.sep, "w"), (self.ctx, "e"), (self.bar, "w"), (self.btn, "w")]
+        for col, cell in enumerate(cells):
             if cell:
                 w, sticky = cell
-                w.grid(row=row, column=col, sticky=sticky, padx=(0, 6) if w is not self.bar else (2, 0), pady=1)
-            col += 1
+                pad = (2, 4) if w is self.bar else (0, 6)
+                w.grid(row=row, column=col, sticky=sticky, padx=pad, pady=1)
 
     def destroy(self) -> None:
         for w in self.widgets:
             w.destroy()
 
-    def update(self, s: dict) -> None:
-        self.name.config(text=f"{s['name'] or 'llama'} {port_of(s['url'])}")
+    def click(self, _e=None) -> str:
+        if self._action == "stop":
+            # first click arms it, a second click within 3 s stops the server
+            if time.monotonic() < self._armed_until:
+                self._armed_until = 0
+                self.m.launchers.stop(self.url)
+            else:
+                self._armed_until = time.monotonic() + 3
+        elif self._action == "start":
+            lch = self.m.launchers.for_url(self.url)
+            if lch:
+                self.m.launchers.start(lch)
+        return "break"  # don't start a drag
+
+    def set_button(self, action: str | None, text: str, color: str) -> None:
+        self._action, self._btn_fg = action, color
+        self.btn.config(text=text, fg=color, cursor="hand2" if action else "")
+
+    def update(self, s: dict, launcher: dict | None, state: str, started_at: float | None) -> None:
+        name = s["name"] or (launcher or {}).get("name") or "llama-server"
+        self.name.config(text=f"{name} {port_of(self.url)}")
         self.bar.delete("all")
+
+        # start / stop button
+        if state == "starting":
+            secs = int(time.monotonic() - (started_at or time.monotonic()))
+            self.set_button(None, f"… {secs}s", YELLOW)
+        elif state == "stopping":
+            self.set_button(None, "…", YELLOW)
+        elif s["up"] and is_local(self.url):
+            armed = time.monotonic() < self._armed_until
+            self.set_button("stop", "Stop?" if armed else "■ Stop", RED if armed else DIM)
+        elif not s["up"] and launcher:
+            self.set_button("start", "▶ Start", GREEN)
+        else:
+            self.set_button(None, "", DIM)
+
         if not s["up"]:
-            self.dot.config(fg=RED)
-            self.speed.config(text="offline", fg=DIM)
+            self.dot.config(fg=YELLOW if state == "starting" else DIM if launcher else RED)
+            self.speed.config(text="loading…" if state == "starting" else "stopped" if launcher else "offline",
+                              fg=DIM)
             for w in (self.total, self.pp, self.ctx):
                 w.config(text="")
             return
@@ -690,7 +1067,9 @@ class Meter:
         self.commands: queue.Queue = queue.Queue()
         self.pollers: dict[str, Poller] = {}
         self.row_widgets: dict[str, Row] = {}
+        self.found: set[str] = set()  # running servers found automatically (not pinned)
         self._dialog: ServersDialog | None = None
+        self._order: list[str] = []
 
         self.root = tk.Tk()
         self.root.title(APP_NAME)
@@ -700,28 +1079,37 @@ class Meter:
         self.root.attributes("-alpha", float(cfg["opacity"]))
         self.rows = tk.Frame(self.root, bg=BG, padx=10, pady=5)
         self.rows.pack()
+        self.empty = tk.Label(self.rows, text="● No llama-server running", bg=BG, fg=DIM, font=FONT_DIM)
 
         self.topmost_var = tk.BooleanVar(value=bool(cfg["topmost"]))
         self.compact_var = tk.BooleanVar(value=bool(cfg["compact"]))
         self.startup_var = tk.BooleanVar(value=startup_enabled())
         self.opacity_var = tk.DoubleVar(value=float(cfg["opacity"]))
         self.reset_var = tk.StringVar(value=cfg["total_reset"])
-        self.menu = self.build_menu()
+        self.menu = tk.Menu(self.root, tearoff=0)
         self.bind_bar(self.root)
         self.bind_bar(self.rows)
+        self.bind_bar(self.empty)
+        self.launchers = Launchers(self)
         self.tray = Tray(self)
 
-        self.set_servers(cfg["servers"], save=False)
+        self.sync_rows()
         self.place()
         if not cfg["visible"] and self.tray.ok:
             self.root.withdraw()
-        if cfg["auto_find"]:
-            self.auto_find(report=False)
+        self._next_find = 0.0
         self.tick()
 
     # servers ---------------------------------------------------------------
-    def set_servers(self, urls: list[str], save: bool = True) -> None:
-        urls = list(dict.fromkeys(u for u in (normalize_url(x) for x in urls) if u)) or [DEFAULT_URL]
+    def row_order(self) -> list[str]:
+        """Pinned servers, then launchers' servers, then servers found running."""
+        urls = list(self.cfg["servers"])
+        urls += [launcher_url(lch["command"]) for lch in self.cfg["launchers"]]
+        urls += sorted(self.found, key=lambda u: (port_of(u), u))
+        return list(dict.fromkeys(urls))
+
+    def sync_rows(self) -> None:
+        urls = self.row_order()
         for url in list(self.pollers):
             if url not in urls:
                 self.pollers.pop(url).stop()
@@ -731,37 +1119,78 @@ class Meter:
                 self.pollers[url] = Poller(url, self.cfg["total_reset"]).start()
                 row = Row(self, url)
                 for w in row.widgets:
-                    self.bind_bar(w)
+                    if w is not row.btn:
+                        self.bind_bar(w)
                 self.row_widgets[url] = row
-        self.cfg["servers"] = urls
+        self._order = urls
         self.relayout()
+        self.tray.refresh()
+
+    def ensure_row(self, url: str) -> None:
+        if url not in self.pollers:
+            self.found.add(url)
+            self.sync_rows()
+
+    def set_servers(self, urls: list[str], save: bool = True) -> None:
+        self.cfg["servers"] = list(dict.fromkeys(u for u in (normalize_url(x) for x in urls) if u))
+        self.sync_rows()
         if save:
             self.save()
 
-    def auto_find(self, report: bool) -> None:
-        """Adds running llama-servers that aren't watched yet (in the background)."""
+    def add_found(self, found: list[dict]) -> None:
+        new = {r["url"] for r in found} - set(self._order)
+        if new:
+            self.found |= new
+            self.sync_rows()
 
+    def forget_stale(self) -> None:
+        """Drops auto-found servers that have been offline for a while (and aren't starting)."""
+        now = time.monotonic()
+        keep = set(self.cfg["servers"]) | {launcher_url(lch["command"]) for lch in self.cfg["launchers"]}
+        stale = {u for u in self.found if u not in keep and u in self.pollers and not self.launchers.busy(u)
+                 and not self.pollers[u].snapshot()["up"] and now - self.pollers[u].snapshot()["down_since"] > FORGET_AFTER_S}
+        if stale:
+            self.found -= stale
+            self.sync_rows()
+
+    def auto_find(self, report: bool) -> None:
         def work():
             found = find_servers()
 
             def done():
-                new = [r["url"] for r in found if r["url"] not in self.pollers]
-                if new:
-                    # a default server that isn't running is dropped once a real one is found
-                    keep = [u for u in self.cfg["servers"]
-                            if not (u == DEFAULT_URL and not self.pollers[u].snapshot()["up"] and u not in
-                                    {r["url"] for r in found})]
-                    self.set_servers(keep + new)
+                self.add_found(found)
                 if report:
                     if found:
                         names = ", ".join(f"{port_of(r['url'])} {r['name']}".strip() for r in found)
-                        self.tray.notify(f"Found {len(found)} server(s): {names}" + ("" if new else " (already watched)"))
+                        self.tray.notify(f"Found {len(found)} server(s): {names}")
                     else:
-                        self.tray.notify("No llama-server found on this computer.")
+                        self.tray.notify("No llama-server is running on this computer.")
 
             self.commands.put(done)
 
         threading.Thread(target=work, daemon=True).start()
+
+    def display_name(self, url: str) -> str:
+        p = self.pollers.get(url)
+        lch = self.launchers.for_url(url)
+        return (p.name if p else "") or (lch.get("name") if lch else "") or port_of(url)
+
+    def server_actions(self) -> list[tuple[str, callable, bool]]:
+        """Start/stop entries for the tray menu."""
+        out = []
+        for url in self._order:
+            p = self.pollers.get(url)
+            if not p:
+                continue
+            up, state, lch = p.snapshot()["up"], self.launchers.busy(url), self.launchers.for_url(url)
+            name = self.display_name(url)
+            if state:
+                out.append((f"{name}: {state}…", lambda: None, False))
+            elif up and is_local(url):
+                out.append((f"Stop {name}", lambda u=url: self.launchers.stop(u), True))
+            elif not up and lch:
+                out.append((f"Start {name}", lambda lc=lch: self.launchers.start(lc), True))
+        return out
 
     def open_servers(self) -> None:
         if self._dialog is not None and self._dialog.alive():
@@ -772,27 +1201,39 @@ class Meter:
 
     # layout ----------------------------------------------------------------
     def relayout(self) -> None:
-        many = len(self.cfg["servers"]) > 1
-        for i, url in enumerate(self.cfg["servers"]):  # config order
+        self.empty.grid_forget()
+        for i, url in enumerate(self._order):
             if url in self.row_widgets:
-                self.row_widgets[url].layout(i, show_name=many, compact=bool(self.cfg["compact"]))
+                self.row_widgets[url].layout(i, compact=bool(self.cfg["compact"]))
+        if not self._order:
+            self.empty.grid(row=0, column=0)
 
     def bind_bar(self, w) -> None:
         w.bind("<ButtonPress-1>", self.start_drag)
         w.bind("<B1-Motion>", self.drag)
         w.bind("<ButtonRelease-1>", lambda _e: self.save())
         w.bind("<Double-Button-1>", lambda _e: self.toggle_compact(flip=True))
-        w.bind("<Button-3>", lambda e: self.menu.tk_popup(e.x_root, e.y_root))
+        w.bind("<Button-3>", self.popup)
 
     # menu -----------------------------------------------------------------
-    def build_menu(self) -> tk.Menu:
-        m = tk.Menu(self.root, tearoff=0)
-        m.add_command(label="Servers…", command=self.open_servers)
+    def popup(self, e) -> None:
+        m = self.menu
+        m.delete(0, "end")
+        for label, fn, enabled in self.server_actions():
+            m.add_command(label=label, command=fn, state="normal" if enabled else "disabled")
+        for lch in self.cfg["launchers"]:  # launchers whose server row isn't showing a start entry
+            url = launcher_url(lch["command"])
+            if url not in self._order:
+                m.add_command(label=f"Start {lch.get('name')}", command=lambda lc=lch: self.launchers.start(lc))
+        if m.index("end") is not None:
+            m.add_separator()
+        m.add_command(label="Servers & launchers…", command=self.open_servers)
         m.add_command(label="Find servers now", command=lambda: self.auto_find(report=True))
         m.add_separator()
         m.add_checkbutton(label="Compact", variable=self.compact_var, command=self.toggle_compact)
         m.add_checkbutton(label="Always on top", variable=self.topmost_var, command=self.toggle_topmost)
         if sys.platform == "win32":
+            self.startup_var.set(startup_enabled())
             m.add_checkbutton(label="Start with Windows", variable=self.startup_var, command=self.toggle_startup)
         op = tk.Menu(m, tearoff=0)
         for v in (1.0, 0.95, 0.85, 0.75, 0.6):
@@ -808,7 +1249,7 @@ class Meter:
         m.add_separator()
         m.add_command(label=f"{APP_NAME} {VERSION}", state="disabled")
         m.add_command(label="Quit", command=self.quit)
-        return m
+        m.tk_popup(e.x_root, e.y_root)
 
     def toggle_compact(self, flip: bool = False) -> None:
         if flip:
@@ -913,21 +1354,30 @@ class Meter:
                 self.commands.get_nowait()()
             except queue.Empty:
                 break
+        now = time.monotonic()
+        if self.cfg["auto_find"] and now >= self._next_find:
+            self._next_find = now + FIND_EVERY_S
+            self.auto_find(report=False)
+        self.forget_stale()
+
         lines, any_busy = [], False
-        for url in self.cfg["servers"]:
+        for url in self._order:
             p, row = self.pollers.get(url), self.row_widgets.get(url)
             if not p or not row:
                 continue
             s = p.snapshot()
-            row.update(s)
+            state = self.launchers.busy(url)
+            row.update(s, self.launchers.for_url(url), state, self.launchers.started_at.get(url))
             any_busy |= s["busy"]
-            label = s["name"] or port_of(url)
-            if s["up"]:
+            label = self.display_name(url)
+            if state:
+                lines.append(f"{label}: {state}…")
+            elif s["up"]:
                 lines.append(f"{label}: {s['out_rate']:.1f} tok/s · {fmt_k(s['total'])} tok · "
                              f"{fmt_k(s['used'])}/{fmt_k(s['ctx'])}")
             else:
-                lines.append(f"{label}: offline")
-        self.tray.set_status("\n".join(lines) or APP_NAME, any_busy)
+                lines.append(f"{label}: stopped")
+        self.tray.set_status("\n".join(lines) or f"{APP_NAME}: no server running", any_busy)
         self.root.after(250, self.tick)
 
 
@@ -935,7 +1385,7 @@ class Meter:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=APP_NAME)
-    ap.add_argument("--url", action="append", help=f"llama-server base URL; repeat for several (default {DEFAULT_URL})")
+    ap.add_argument("--url", action="append", help="llama-server base URL to always show; repeat for several")
     args = ap.parse_args()
 
     if not single_instance():

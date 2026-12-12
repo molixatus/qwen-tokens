@@ -1,28 +1,30 @@
 # Qwen Tokens
 
-A tiny always-on-top Windows bar, with a tray icon, that shows **live token stats** for local [llama.cpp](https://github.com/ggml-org/llama.cpp) servers (`llama-server`), whichever app you use to talk to them. It finds your servers by itself and shows one row per server:
+A tiny always-on-top Windows bar, with a tray icon, that shows **live token stats** for local [llama.cpp](https://github.com/ggml-org/llama.cpp) servers (`llama-server`), and **starts and stops** them. It finds running servers by itself and shows one row per server:
 
 ```
-● 19.1 tok/s · 1.2K tok · 687 ppts | 87.8K / 131.1K ▰▰▰▰▱▱
+● qwen4-35b-a3b :8080   25.5 tok/s · 2.6K tok · 687 ppts | 66.3K / 131.1K ▰▰▰▱▱▱  ■ Stop
 ```
 
-With more than one server, each row starts with the model name and port, and the columns line up:
+With several servers, the rows line up:
 
 ```
-● Qwen4-35B-A3B :8091   34.2 tok/s · 251 tok · 690 ppts |  3.9K / 131.1K ▰▱▱▱▱▱
-● qwen3-coder   :8080   31.3 tok/s · 179 tok · 512 ppts | 21.2K / 32.8K  ▰▰▰▰▱▱
+● qwen4-35b-a3b :8080   34.2 tok/s · 251 tok · 690 ppts |  3.9K / 131.1K ▰▱▱▱▱▱  ■ Stop
+● Qwen3 Coder   :8081   stopped                                                   ▶ Start
 ```
 
 | Field | Meaning |
 | --- | --- |
-| ● | green while the server is working, grey when idle, red when it can't be reached (the row then says *offline*) |
+| ● | green while the server is working, grey when idle or stopped, yellow while loading, red when it can't be reached |
+| name :port | the model (its `--alias`, or the .gguf file name) and the server's port |
 | **tok/s** | output tokens per second, live while the model writes |
 | **tok** | total output tokens for the current prompt; resets on each new prompt |
 | **ppts** | prompt tokens processed per second, live while it reads the prompt |
 | **used / ctx** | context used by the latest request, out of the server's real context size (`n_ctx`) |
 | bar | context fill: green, yellow from 60%, red from 85% |
+| **▶ Start / ■ Stop** | start the server (needs a launcher), or stop it and free its RAM and VRAM |
 
-It works with any model llama-server runs (Qwen3 Coder, etc.) and any client: Claude Code, OpenCode, a chat UI, scripts. It reads the server directly, so nothing needs a plugin.
+It works with any model llama-server runs and any client: Claude Code, OpenCode, a chat UI, scripts. It reads the server directly, so nothing needs a plugin.
 
 ## Install
 
@@ -49,11 +51,28 @@ That writes `dist\QwenTokens.exe`.
 
 - **Drag** the bar anywhere; it remembers where you left it.
 - **Double-click** to toggle compact mode (hides ppts).
-- **Right-click** for the menu: servers, find servers now, compact, always on top, **Start with Windows**, opacity, when the token total resets, hide bar, quit.
+- **Right-click** for the menu: start/stop each server, servers & launchers, find servers now, compact, always on top, **Start with Windows**, opacity, when the token total resets, hide bar, quit.
+
+### Start and stop
+
+- **■ Stop** on a row stops that server: click once, then click **Stop?** again within 3 seconds. It ends the process listening on that port (and anything it started), which frees its RAM and VRAM. Stop works on any server running on this computer, however it was started.
+- **▶ Start** appears on a stopped server that has a **launcher**. While it loads, the row shows *loading…* and a timer; a notification says when it's ready, or points to the log if it fails.
+- The tray menu has the same **Start …** / **Stop …** entries.
+
+### Launchers
+
+A launcher is the `llama-server` command line that starts a server. Set them up in right-click → **Servers & launchers…**:
+
+- **Copy from running server** (easiest): start your server the way you normally do, select it under Servers, and press this. It copies the exact command line of the running process into a new launcher.
+- **Add…** / **Edit…** take a name, the command line, and an optional working folder. The window shows which URL and model the command will serve (from `--port`, `--host` and `--alias`).
+- The server's output goes to `%APPDATA%\QwenTokens\logs\<name>.log`.
+- A launcher's server always has a row, so it can be started when it isn't running.
+
+The app doesn't stop servers when it quits; they keep running until you stop them.
 
 ### Tray icon
 
-The app puts an icon in the Windows notification area. It turns green while the server is working, and hovering it shows the current stats for each server. Click it to show or hide the bar; right-click for the same settings plus Quit. Windows 11 may put new icons under the **^** overflow at first; drag it onto the taskbar to keep it visible.
+The app puts an icon in the Windows notification area. It turns green while a server is working, and hovering it shows each server's stats. Click it to show or hide the bar; right-click for start/stop and the settings. Windows 11 may put new icons under the **^** overflow at first; drag it onto the taskbar to keep it visible.
 
 ### Token total
 
@@ -66,30 +85,30 @@ Only one copy runs at a time. Settings are saved in `%APPDATA%\QwenTokens\config
 
 ## Servers
 
-**Automatic:** at startup the app looks for llama-servers running on this computer and adds any it finds. It checks every listening local port, so a server on any port is found. **Find servers now** (right-click the bar or tray icon) runs the same search on demand.
+**Automatic:** every 30 seconds the app looks for llama-servers running on this computer, on any port, and adds a row for each. A server it found that stops answering is removed after 30 seconds. **Find servers now** runs the search on demand.
 
-**Servers… window** (right-click → **Servers…**):
+**Servers & launchers… window:**
 
 - **Auto-find** searches now and lists what it finds, with each model's name and context size.
-- **Test** checks the selected server; **Remove** drops it.
-- **Add** takes any URL, such as another machine on your network (`http://192.168.1.20:8080`).
-- **Find servers automatically at startup** turns the startup search on or off.
-- **Save** applies the list; the bar shows one row per server.
+- **Add URL** pins a server so it always has a row, such as another machine on your network (`http://192.168.1.20:8080`). **Remove** unpins it; **Test** checks it.
+- **Find running servers automatically** turns the automatic search on or off.
 
-**At launch:** `--url` sets the list (repeat it for several):
+**At launch:** `--url` pins servers (repeat it for several):
 
 ```
-QwenTokens.exe --url http://127.0.0.1:8080 --url http://127.0.0.1:8091
+QwenTokens.exe --url http://127.0.0.1:8080 --url http://192.168.1.20:8080
 ```
 
 ## Requirements
 
-- Windows 10 or 11 (the source also runs on macOS and Linux with Python's Tk, minus Start with Windows).
+- Windows 10 or 11 (the source also runs on macOS and Linux with Python's Tk, minus Start with Windows, auto-find on every port, and stop for servers it didn't start).
 - A `llama-server` with the `/slots` endpoint enabled. It is on by default; `--no-slots` turns it off.
 
 ## How it works
 
 Every half second it reads each server's `/slots`, which reports, for each slot, the request's prompt size, how much of the prompt has been processed, and how many tokens have been generated. Speeds are worked out from how those numbers change. llama-server reports prompt progress in batch-sized jumps, so ppts is timed between jumps.
+
+Auto-find lists the ports that are listening on this computer (`netstat`) and asks each one for `/slots`. Stop finds the process that owns the server's port and ends it with `taskkill /T`. Start runs the launcher's command with no window and waits for `/health` to report `ok`.
 
 ## License
 
