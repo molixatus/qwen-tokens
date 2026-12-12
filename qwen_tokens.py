@@ -1,12 +1,13 @@
 """Qwen Tokens: a small always-on-top token meter for a local llama.cpp server.
 
-    ● 48.8 tok/s · 687 ppts | 39.4K / 131.1K [=====     ]
+    ● 48.8 tok/s · 1.2K tok · 687 ppts | 39.4K / 131.1K [=====     ]
 
   tok/s       output tokens per second (live while generating, last value when idle)
+  tok         output tokens generated for the current prompt (resets on each new prompt)
   ppts        prompt tokens processed per second
   used / ctx  context used by the latest request, out of the server's n_ctx
 
-Drag to move. Double-click to toggle compact. Right-click for settings.
+Drag to move. Double-click to toggle compact. Right-click (bar or tray icon) for settings.
 Usage: qwen_tokens [--url http://127.0.0.1:8080]
 """
 
@@ -15,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import queue
 import sys
 import threading
 import time
@@ -27,6 +29,7 @@ APP_ID = "QwenTokens"
 VERSION = "1.0.0"
 DEFAULT_URL = "http://127.0.0.1:8080"
 POLL_S = 0.5
+IDLE_RESET_S = 20  # "each turn" mode: a new request after this much idle starts a new count
 BAR_W, BAR_H = 60, 8
 
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), APP_ID)
@@ -53,6 +56,8 @@ DEFAULTS = {
     "compact": False,
     "opacity": 0.95,
     "topmost": True,
+    "visible": True,
+    "total_reset": "request",  # "request": every request to the server; "turn": after IDLE_RESET_S idle
 }
 
 
@@ -145,6 +150,12 @@ class Poller:
         self.busy = False
         self.up = False
         self.error = ""
+        self.reset_mode = "request"
+        self.total = 0  # output tokens for the current prompt
+        self._base = 0  # finished requests' output in this turn ("turn" mode)
+        self._cur_task = None
+        self._cur_decoded = 0
+        self._last_busy = 0.0
         self.lock = threading.Lock()
 
     def set_url(self, url: str) -> None:
@@ -153,6 +164,8 @@ class Poller:
             self.prev.clear()
             self.out_rate = self.pp_rate = 0.0
             self.used = self.ctx = 0
+            self.total = self._base = self._cur_decoded = 0
+            self._cur_task = None
 
     def poll_once(self) -> None:
         try:
@@ -167,7 +180,7 @@ class Poller:
 
         now = time.monotonic()
         busy_any = False
-        best = None  # (n_ctx, used) of the slot to report
+        best = None  # (n_ctx, used, task, decoded) of the slot to report
         for s in slots:
             sid = s.get("id", 0)
             task = s.get("id_task", -1)
@@ -192,12 +205,13 @@ class Poller:
                 self.prev[sid] = (task, decoded, p_done, now, now)
 
             used = p_total + decoded
+            entry = (s.get("n_ctx", 0), used, task, decoded)
             if processing:
                 if not busy_any or used > best[1]:
-                    best = (s.get("n_ctx", 0), used)
+                    best = entry
                 busy_any = True
             elif not busy_any and (best is None or used > best[1]):
-                best = (s.get("n_ctx", 0), used)
+                best = entry
 
         with self.lock:
             self.up, self.busy, self.error = True, busy_any, ""
@@ -205,11 +219,96 @@ class Poller:
                 self.ctx = best[0]
                 if best[1] > 0:
                     self.used = best[1]
+            if busy_any and best:
+                self._count(best[2], best[3], now)
+                self._last_busy = now
+
+    def _count(self, task, decoded: int, now: float) -> None:
+        """Running output total for the current prompt (caller holds the lock)."""
+        if task != self._cur_task:
+            new_turn = self.reset_mode == "request" or now - self._last_busy > IDLE_RESET_S
+            self._base = 0 if new_turn else self._base + self._cur_decoded
+            self._cur_task, self._cur_decoded = task, 0
+        self._cur_decoded = max(self._cur_decoded, decoded)
+        self.total = self._base + self._cur_decoded
 
     def run(self) -> None:
         while True:
             self.poll_once()
             time.sleep(POLL_S)
+
+
+# --------------------------------------------------------------------------- icon + tray
+
+def draw_icon(size: int = 256, active: bool = True):
+    """The app icon: dark rounded square, rising bars, a context bar. Needs Pillow."""
+    from PIL import Image, ImageDraw
+
+    S = 256
+    img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((8, 8, S - 8, S - 8), radius=48, fill=BG)
+    accent = GREEN if active else "#6b6e75"
+    for i, h in enumerate((70, 110, 150)):
+        x0 = 52 + i * 56
+        d.rounded_rectangle((x0, 190 - h, x0 + 40, 190), radius=8, fill=accent if i < 2 else FG)
+    d.rounded_rectangle((52, 206, S - 52, 220), radius=7, fill=BAR_BG)
+    d.rounded_rectangle((52, 206, 150, 220), radius=7, fill=accent)
+    return img if size == S else img.resize((size, size), Image.LANCZOS)
+
+
+class Tray:
+    """Windows tray icon (pystray). Its menu runs on another thread, so actions are queued to Tk."""
+
+    def __init__(self, meter: "Meter"):
+        self.m = meter
+        self.icon = None
+        self.ok = False
+        self._title = ""
+        self._active = None
+        try:
+            import pystray
+            from pystray import Menu, MenuItem as Item
+        except ImportError:
+            return  # runs without a tray icon (pip install pystray pillow)
+
+        def do(fn):
+            return lambda _icon=None, _item=None: self.m.commands.put(fn)
+
+        cfg = self.m.cfg
+        menu = Menu(
+            Item("Show bar", do(lambda: self.m.set_visible(not cfg["visible"])),
+                 checked=lambda _i: bool(cfg["visible"]), default=True),
+            Item("Compact", do(lambda: self.m.toggle_compact(flip=True)), checked=lambda _i: bool(cfg["compact"])),
+            Item("Always on top", do(self.m.flip_topmost), checked=lambda _i: bool(cfg["topmost"])),
+            Item("Start with Windows", do(self.m.flip_startup), checked=lambda _i: startup_enabled(),
+                 visible=sys.platform == "win32"),
+            Item("Server URL…", do(self.m.ask_url)),
+            Menu.SEPARATOR,
+            Item("Quit", do(self.m.quit)),
+        )
+        self._images = {True: draw_icon(64, True), False: draw_icon(64, False)}
+        self.icon = pystray.Icon(APP_ID, self._images[False], APP_NAME, menu)
+        self.icon.run_detached()
+        self.ok = True
+
+    def set_status(self, title: str, active: bool) -> None:
+        if not self.icon:
+            return
+        if title != self._title:
+            self._title = title
+            self.icon.title = title[:127]  # Windows tooltip limit
+        if active != self._active:
+            self._active = active
+            self.icon.icon = self._images[active]
+
+    def refresh(self) -> None:
+        if self.icon:
+            self.icon.update_menu()
+
+    def stop(self) -> None:
+        if self.icon:
+            self.icon.stop()
 
 
 # --------------------------------------------------------------------------- window
@@ -229,11 +328,12 @@ class Meter:
         frame.pack()
         self.dot = tk.Label(frame, text="●", bg=BG, fg=DIM, font=FONT_DIM)
         self.speed = tk.Label(frame, text="-- tok/s", bg=BG, fg=DIM, font=FONT)
+        self.total_lbl = tk.Label(frame, text="· 0 tok", bg=BG, fg=DIM, font=FONT_DIM)
         self.pp = tk.Label(frame, text="· -- ppts", bg=BG, fg=DIM, font=FONT_DIM)
         self.sep = tk.Label(frame, text="|", bg=BG, fg=SEP, font=FONT_DIM)
         self.ctx = tk.Label(frame, text="-- / --", bg=BG, fg=DIM, font=FONT_DIM)
         self.bar = tk.Canvas(frame, width=BAR_W, height=BAR_H, bg=BG, highlightthickness=0)
-        for w in (self.dot, self.speed, self.pp, self.sep, self.ctx):
+        for w in (self.dot, self.speed, self.total_lbl, self.pp, self.sep, self.ctx):
             w.pack(side="left", padx=(0, 6))
         self.bar.pack(side="left", padx=(2, 0))
 
@@ -241,9 +341,13 @@ class Meter:
         self.compact_var = tk.BooleanVar(value=bool(cfg["compact"]))
         self.startup_var = tk.BooleanVar(value=startup_enabled())
         self.opacity_var = tk.DoubleVar(value=float(cfg["opacity"]))
+        self.reset_var = tk.StringVar(value=cfg["total_reset"])
+        self.p.reset_mode = cfg["total_reset"]
         self.menu = self.build_menu()
+        self.commands: queue.Queue = queue.Queue()
+        self.tray = Tray(self)
 
-        for w in (self.root, frame, self.dot, self.speed, self.pp, self.sep, self.ctx, self.bar):
+        for w in (self.root, frame, self.dot, self.speed, self.total_lbl, self.pp, self.sep, self.ctx, self.bar):
             w.bind("<ButtonPress-1>", self.start_drag)
             w.bind("<B1-Motion>", self.drag)
             w.bind("<ButtonRelease-1>", lambda _e: self.save())
@@ -252,6 +356,8 @@ class Meter:
 
         self.apply_compact()
         self.place()
+        if not cfg["visible"] and self.tray.ok:
+            self.root.withdraw()
         self.tick()
 
     # menu -----------------------------------------------------------------
@@ -266,6 +372,13 @@ class Meter:
         for v in (1.0, 0.95, 0.85, 0.75, 0.6):
             op.add_radiobutton(label=f"{int(v * 100)}%", value=v, variable=self.opacity_var, command=self.set_opacity)
         m.add_cascade(label="Opacity", menu=op)
+        rs = tk.Menu(m, tearoff=0)
+        rs.add_radiobutton(label="Every request", value="request", variable=self.reset_var, command=self.set_reset)
+        rs.add_radiobutton(
+            label=f"Every turn (after {IDLE_RESET_S}s idle)", value="turn", variable=self.reset_var, command=self.set_reset
+        )
+        m.add_cascade(label="Reset token total", menu=rs)
+        m.add_command(label="Hide bar (keep in tray)", command=lambda: self.set_visible(False))
         m.add_separator()
         m.add_command(label=f"{APP_NAME} {VERSION}", state="disabled")
         m.add_command(label="Quit", command=self.quit)
@@ -294,12 +407,20 @@ class Meter:
         if self.cfg["compact"]:
             self.pp.pack_forget()
         elif not self.pp.winfo_ismapped():
-            self.pp.pack(side="left", padx=(0, 6), after=self.speed)
+            self.pp.pack(side="left", padx=(0, 6), after=self.total_lbl)
 
     def toggle_topmost(self) -> None:
         self.cfg["topmost"] = self.topmost_var.get()
         self.root.attributes("-topmost", self.cfg["topmost"])
         self.save()
+
+    def flip_topmost(self) -> None:
+        self.topmost_var.set(not self.topmost_var.get())
+        self.toggle_topmost()
+
+    def flip_startup(self) -> None:
+        self.startup_var.set(not startup_enabled())
+        self.toggle_startup()
 
     def toggle_startup(self) -> None:
         try:
@@ -307,14 +428,36 @@ class Meter:
         except OSError:
             pass
         self.startup_var.set(startup_enabled())
+        self.tray.refresh()
 
     def set_opacity(self) -> None:
         self.cfg["opacity"] = self.opacity_var.get()
         self.root.attributes("-alpha", self.cfg["opacity"])
         self.save()
 
+    def set_reset(self) -> None:
+        self.cfg["total_reset"] = self.reset_var.get()
+        with self.p.lock:
+            self.p.reset_mode = self.cfg["total_reset"]
+        self.save()
+
+    def set_visible(self, visible: bool) -> None:
+        if not visible and not self.tray.ok:
+            return  # no tray icon to bring it back from
+        self.cfg["visible"] = visible
+        if visible:
+            self.root.deiconify()
+            self.root.overrideredirect(True)
+            self.root.attributes("-topmost", bool(self.cfg["topmost"]))
+            self.root.lift()
+        else:
+            self.root.withdraw()
+        self.save()
+        self.tray.refresh()
+
     def quit(self) -> None:
         self.save()
+        self.tray.stop()
         self.root.destroy()
 
     # position -------------------------------------------------------------
@@ -331,7 +474,8 @@ class Meter:
         self.root.geometry(f"+{x}+{y}")
 
     def save(self) -> None:
-        self.cfg["x"], self.cfg["y"] = self.root.winfo_x(), self.root.winfo_y()
+        if self.root.winfo_viewable():
+            self.cfg["x"], self.cfg["y"] = self.root.winfo_x(), self.root.winfo_y()
         save_config(self.cfg)
 
     def start_drag(self, e) -> None:
@@ -342,20 +486,33 @@ class Meter:
 
     # drawing --------------------------------------------------------------
     def tick(self) -> None:
+        while True:  # commands from the tray thread
+            try:
+                self.commands.get_nowait()()
+            except queue.Empty:
+                break
         with self.p.lock:
-            up, busy = self.p.up, self.p.busy
+            up, busy, total = self.p.up, self.p.busy, self.p.total
             out_rate, pp_rate, used, ctx = self.p.out_rate, self.p.pp_rate, self.p.used, self.p.ctx
         self.bar.delete("all")
         if not up:
             self.dot.config(fg=RED)
             self.speed.config(text="llama-server offline", fg=DIM)
+            self.total_lbl.config(text="")
             self.pp.config(text="")
             self.ctx.config(text="")
+            self.tray.set_status(f"{APP_NAME}: llama-server offline", False)
         else:
             live = FG if busy else DIM
             self.dot.config(fg=GREEN if busy else DIM)
             self.speed.config(text=f"{out_rate:.1f} tok/s" if out_rate else "-- tok/s", fg=live)
+            self.total_lbl.config(text=f"· {fmt_k(total)} tok", fg=live)
             self.pp.config(text=f"· {pp_rate:.0f} ppts" if pp_rate else "· -- ppts")
+            self.tray.set_status(
+                f"{APP_NAME}: {out_rate:.1f} tok/s · {fmt_k(total)} tok\n"
+                f"{fmt_k(used)} / {fmt_k(ctx)} context" + (" · working" if busy else ""),
+                busy,
+            )
             self.ctx.config(text=f"{fmt_k(used)} / {fmt_k(ctx)}" if ctx else "-- / --", fg=live)
             frac = min(1.0, used / ctx) if ctx else 0.0
             color = GREEN if frac < 0.6 else YELLOW if frac < 0.85 else RED
