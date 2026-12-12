@@ -1,57 +1,63 @@
-# qwen-tokens
+# Qwen Tokens
 
-A Claude Code mod that shows **live token counts** for a local [llama.cpp](https://github.com/ggml-org/llama.cpp) server (for example Qwen3 Coder running behind `llama-server`) while it works.
+A tiny always-on-top Windows bar that shows **live token stats** for a local [llama.cpp](https://github.com/ggml-org/llama.cpp) server (`llama-server`), whichever app you use to talk to it:
+
+```
+● 19.1 tok/s · 687 ppts | 87.8K / 131.1K ▰▰▰▰▱▱
+```
+
+| Field | Meaning |
+| --- | --- |
+| ● | green while the server is working, grey when idle, red when it can't be reached |
+| **tok/s** | output tokens per second, live while the model writes |
+| **ppts** | prompt tokens processed per second, live while it reads the prompt |
+| **used / ctx** | context used by the latest request, out of the server's real context size (`n_ctx`) |
+| bar | context fill: green, yellow from 60%, red from 85% |
+
+It works with any model llama-server runs (Qwen3 Coder, etc.) and any client: Claude Code, OpenCode, a chat UI, scripts. It reads the server directly, so nothing needs a plugin.
 
 ## Install
 
-At the prompt of a Claude Code terminal session:
+**Download:** grab `QwenTokens.exe` from the [latest release](https://github.com/molixatus/qwen-tokens/releases/latest) and run it. Nothing else is needed.
+
+**Or run from source** (Python 3.10+, standard library only):
 
 ```
-/plugin install qwen-tokens --marketplace molixatus/qwen-tokens
+python qwen_tokens.py
 ```
 
-Answer `y` to add the marketplace, then choose a scope (user scope loads it in every session).
-
-From a shell:
+**Or build the .exe yourself:**
 
 ```
-claude plugin install qwen-tokens --marketplace molixatus/qwen-tokens
+powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-In the desktop app, where `/plugin` does not run: click **+** next to the prompt box, then **Plugins**, **Add marketplace** with `molixatus/qwen-tokens`, then **Add plugin**.
+That writes `dist\QwenTokens.exe`.
 
-## How it works
+## Use
 
-Claude Code's own context meter only updates when a model response starts and ends. This mod polls llama-server's `/slots` endpoint every second instead, so you watch the numbers climb:
+- **Drag** the bar anywhere; it remembers where you left it.
+- **Double-click** to toggle compact mode (hides ppts).
+- **Right-click** for the menu: server URL, compact, always on top, **Start with Windows**, opacity, quit.
+
+Only one copy runs at a time. Settings are saved in `%APPDATA%\QwenTokens\config.json`.
+
+## Server address
+
+The default is `http://127.0.0.1:8080`. Change it from the right-click menu (**Server URL…**) or at launch:
 
 ```
-● Qwen: reading 29.2k/31.3k (850 t/s) · out 412 (38.0 t/s) · ctx 31.7k/131k (24%)
+QwenTokens.exe --url http://127.0.0.1:8081
 ```
-
-- **reading / prompt**: prompt tokens processed so far, out of the request's total, with speed
-- **out**: output tokens generated so far, with tokens per second
-- **ctx**: context used out of the server's real `n_ctx`
-
-## Where it shows
-
-- A row **above the prompt** while the server is busy (and for 30 s after, with the final numbers). It has a **Hide** button.
-- The **status line**.
-- A **pane** with a per-slot breakdown: run `/qwen-tokens`. Running it also brings the row back after you hide it.
-
-Which of these appear depends on the app hosting Claude Code (terminal, desktop app, or another client).
-
-## Settings
-
-| Option | Default | What it is |
-| --- | --- | --- |
-| `serverUrl` | `http://127.0.0.1:8080` | Base URL of your llama-server. The mod reads `<serverUrl>/slots`. |
-
-Change it in `/config`, or in `settings.json` under `pluginConfigs`.
 
 ## Requirements
 
-- A llama.cpp `llama-server` with the `/slots` endpoint enabled (it is on by default; `--no-slots` turns it off).
-- Works with any model llama-server runs, not only Qwen.
+- Windows 10 or 11 (the source also runs on macOS and Linux with Python's Tk, minus Start with Windows).
+- A `llama-server` with the `/slots` endpoint enabled. It is on by default; `--no-slots` turns it off.
+
+## How it works
+
+Every half second it reads `<server>/slots`, which reports, for each slot, the request's prompt size, how much of the prompt has been processed, and how many tokens have been generated. Speeds are worked out from how those numbers change. llama-server reports prompt progress in batch-sized jumps, so ppts is timed between jumps.
 
 ## License
 
