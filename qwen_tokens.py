@@ -16,7 +16,10 @@ Usage: qwen_tokens [--url http://127.0.0.1:8080 [--url ...]]
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import json
+import logging
+import logging.handlers
 import os
 import queue
 import re
@@ -31,7 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 POLL_S = 0.5
 NAME_RETRY_S = 10
 FIND_EVERY_S = 30  # background auto-find interval
@@ -46,6 +49,8 @@ COMMON_PORTS = [*range(8000, 8100), *range(5000, 5011), 1234, 3000, 7860, 9000, 
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), APP_ID)
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 LOG_DIR = os.path.join(CONFIG_DIR, "logs")
+APP_LOG = os.path.join(LOG_DIR, "qwentokens.log")
+log = logging.getLogger(APP_ID)
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 BG = "#111214"
@@ -1235,6 +1240,10 @@ class Meter:
         self.root = tk.Tk()
         self.root.title(APP_NAME)
         self.root.overrideredirect(True)
+        # Tk's default answer to a close request (Alt+F4 on the focused bar, or another program closing windows)
+        # destroys the bar and ends the app; it closes only from Quit
+        self.root.protocol("WM_DELETE_WINDOW", lambda: log.info("ignored a request to close the bar window"))
+        self.root.report_callback_exception = lambda *exc: log.error("error in the bar", exc_info=exc)
         self.root.configure(bg=BG)
         self.root.attributes("-topmost", bool(cfg["topmost"]))
         self.root.attributes("-alpha", float(cfg["opacity"]))
@@ -1482,6 +1491,7 @@ class Meter:
         self.tray.refresh()
 
     def quit(self) -> None:
+        log.info("quit chosen")
         self.save()
         for p in self.pollers.values():
             p.stop()
@@ -1523,6 +1533,13 @@ class Meter:
 
     # drawing --------------------------------------------------------------
     def tick(self) -> None:
+        try:
+            self._tick()
+        except Exception:  # noqa: BLE001 - log it and keep the bar updating
+            log.exception("error updating the bar")
+        self.root.after(250, self.tick)
+
+    def _tick(self) -> None:
         while True:  # work handed over from the tray and background threads
             try:
                 self.commands.get_nowait()()
@@ -1554,7 +1571,6 @@ class Meter:
             else:
                 lines.append(f"{label}: stopped")
         self.tray.set_status("\n".join(lines) or f"{APP_NAME}: no server running", any_busy)
-        self.root.after(250, self.tick)
 
 
 # --------------------------------------------------------------------------- main
@@ -1566,11 +1582,38 @@ def main() -> None:
 
     if not single_instance():
         return
+    setup_log()
+    log.info("%s %s started", APP_NAME, VERSION)
 
     cfg = load_config()
     if args.url:
         cfg["servers"] = [normalize_url(u) for u in args.url]
-    Meter(cfg).root.mainloop()
+    meter = Meter(cfg)
+    try:
+        meter.root.mainloop()
+    finally:
+        log.info("stopped")
+        meter.tray.stop()
+        logging.shutdown()
+    os._exit(0)  # don't linger with background threads or a tray icon after the bar is gone
+
+
+def setup_log() -> None:
+    """Log to %APPDATA%\\QwenTokens\\logs\\qwentokens.log; the exe has no console to show errors."""
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(APP_LOG, maxBytes=512_000, backupCount=1, encoding="utf-8")
+    except OSError:
+        return
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(threadName)s: %(message)s"))
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    if sys.stderr is None:  # windowed exe: send stray output and crash dumps to the log too
+        sys.stdout = sys.stderr = handler.stream
+    faulthandler.enable(handler.stream)
+    sys.excepthook = lambda *exc: log.critical("unhandled error", exc_info=exc)
+    threading.excepthook = lambda a: log.error("error in thread %s", a.thread and a.thread.name,
+                                               exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
 
 
 if __name__ == "__main__":

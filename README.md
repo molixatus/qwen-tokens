@@ -90,7 +90,7 @@ The app puts an icon in the Windows notification area. It turns green while a se
 
 **Reset total now** (in that menu and the tray menu) sets it to zero at any time. With Strata the count uses Strata's own running total of output tokens, so short requests that start and finish between two updates are still counted.
 
-Only one copy runs at a time. Settings are saved in `%APPDATA%\QwenTokens\config.json`.
+Only one copy runs at a time. Settings are saved in `%APPDATA%\QwenTokens\config.json`. The bar closes only from **Quit**; Alt+F4 and other close requests are ignored. If something goes wrong, details are in `%APPDATA%\QwenTokens\logs\qwentokens.log`.
 
 ## Servers
 
