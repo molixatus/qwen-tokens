@@ -1,0 +1,5 @@
+{
+  "name": "qwen-tokens",
+  "owner": { "name": "molixatus" },
+  "plugins": [{ "name": "qwen-tokens", "source": "./" }]
+}

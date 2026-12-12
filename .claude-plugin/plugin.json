@@ -1,0 +1,18 @@
+{
+  "name": "qwen-tokens",
+  "version": "0.1.0",
+  "description": "Live token counter for a local llama.cpp server (e.g. Qwen3): prompt tokens read, output tokens generated, speed and context used, polled from /slots",
+  "types": "./types/index.d.ts",
+  "license": "MIT",
+  "author": {
+    "name": "molixatus"
+  },
+  "userConfig": {
+    "serverUrl": {
+      "type": "string",
+      "title": "llama-server URL",
+      "description": "Base URL of your llama.cpp server (its /slots endpoint is polled every second)",
+      "default": "http://127.0.0.1:8080"
+    }
+  }
+}
