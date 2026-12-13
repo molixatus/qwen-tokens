@@ -34,7 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 POLL_S = 0.5
 NAME_RETRY_S = 10
 FIND_EVERY_S = 30  # background auto-find interval
@@ -343,6 +343,36 @@ def launcher_name(command: str) -> str:
     return short_model(alias.group(1) if alias else model.group(1) if model else "") or "llama-server"
 
 
+def missing_files(command: str, cwd: str | None) -> list[str]:
+    """Model files (-m/--model, --mmproj, -md/--model-draft) in a llama-server command line that don't exist."""
+    out = []
+    for m in re.finditer(r"(?:^|\s)(?:-m|--model|--mmproj|-md|--model-draft)[\s=]+(\"[^\"]+\"|\S+)", command):
+        path = m.group(1).strip('"')
+        if not os.path.isabs(path):
+            path = os.path.join(cwd or os.getcwd(), path)
+        if not os.path.exists(path):
+            out.append(path)
+    return out
+
+
+def failure_reason(log_file: str) -> str:
+    """A short reason a llama-server quit while loading, from the end of its log."""
+    try:
+        with open(log_file, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()[-60:]
+    except OSError:
+        return ""
+    for line in lines:
+        m = re.search(r"failed to open GGUF file '([^']+)'", line)
+        if m:
+            return f"file not found: {os.path.basename(m.group(1))}"
+    for line in lines:
+        if re.search(r"address already in use|bind.*fail|couldn't bind", line, re.I):
+            return "port already in use"
+    errors = [ln for ln in lines if re.search(r"\s(E|error)\s|error:", ln)]
+    return re.sub(r"^[\d.]+\s+\w\s+\w*\s*", "", errors[-1]).strip()[:80] if errors else ""
+
+
 def safe_name(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "server"
 
@@ -355,6 +385,7 @@ class Launchers:
         self.state: dict[str, str] = {}  # url -> "starting" | "stopping"
         self.started_at: dict[str, float] = {}
         self.procs: dict[str, subprocess.Popen] = {}
+        self.failed: dict[str, str] = {}  # url -> why the last start failed (shown on the bar)
 
     def for_url(self, url: str) -> dict | None:
         for lch in self.m.cfg["launchers"]:
@@ -375,8 +406,14 @@ class Launchers:
             return
         self.state[url] = "starting"
         self.started_at[url] = time.monotonic()
+        self.failed.pop(url, None)
         self.m.ensure_row(url)
         log = self.log_path(lch)
+        missing = missing_files(lch["command"], lch.get("cwd"))
+        if missing:
+            self.done(url, f"{name} can't start: file not found: {missing[0]}",
+                      fail=f"file not found: {os.path.basename(missing[0])}")
+            return
 
         def work():
             if health_ok(url):
@@ -391,13 +428,15 @@ class Launchers:
                     creationflags=NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
                 )
             except Exception as e:  # noqa: BLE001
-                self.done(url, f"{name} didn't start: {e}")
+                self.done(url, f"{name} didn't start: {e}", fail=str(e)[:80])
                 return
             self.procs[url] = proc
             deadline = time.monotonic() + START_TIMEOUT_S
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
-                    self.done(url, f"{name} stopped while loading (exit {proc.returncode}). Log: {log}")
+                    time.sleep(0.3)  # let the log finish
+                    why = failure_reason(log) or f"exit code {proc.returncode}"
+                    self.done(url, f"{name} stopped while loading: {why}. Log: {log}", fail=why)
                     return
                 if health_ok(url):
                     self.done(url, f"{name} is ready on {port_of(url)}.")
@@ -457,10 +496,14 @@ class Launchers:
         threading.Thread(target=work, daemon=True).start()
         self.m.tray.refresh()
 
-    def done(self, url: str, message: str) -> None:
+    def done(self, url: str, message: str, fail: str = "") -> None:
+        (log.warning if fail else log.info)("%s", message)
+
         def finish():
             self.state.pop(url, None)
             self.started_at.pop(url, None)
+            if fail:
+                self.failed[url] = fail
             self.m.tray.notify(message)
             self.m.tray.refresh()
 
@@ -1174,7 +1217,7 @@ class Row:
         self._action, self._btn_fg = action, color
         self.btn.config(text=text, fg=color, cursor="hand2" if action else "")
 
-    def update(self, s: dict, launcher: dict | None, state: str, started_at: float | None) -> None:
+    def update(self, s: dict, launcher: dict | None, state: str, started_at: float | None, failed: str = "") -> None:
         name = s["name"] or (launcher or {}).get("name") or "llama-server"
         self.name.config(text=f"{name} {port_of(self.url)}")
         self.bar.delete("all")
@@ -1206,6 +1249,12 @@ class Row:
                 w.config(text="")
             return
         if not s["up"]:
+            if failed and not state:
+                self.dot.config(fg=RED)
+                self.speed.config(text=f"didn't start: {failed}", fg=RED)
+                for w in (self.total, self.pp, self.ctx):
+                    w.config(text="")
+                return
             self.dot.config(fg=YELLOW if state == "starting" else DIM if launcher else RED)
             self.speed.config(text="loading…" if state == "starting" else "stopped" if launcher else "offline",
                               fg=DIM)
@@ -1236,6 +1285,7 @@ class Meter:
         self.found: set[str] = set()  # running servers found automatically (not pinned)
         self._dialog: ServersDialog | None = None
         self._order: list[str] = []
+        self._closing = False
 
         self.root = tk.Tk()
         self.root.title(APP_NAME)
@@ -1492,6 +1542,7 @@ class Meter:
 
     def quit(self) -> None:
         log.info("quit chosen")
+        self._closing = True
         self.save()
         for p in self.pollers.values():
             p.stop()
@@ -1533,6 +1584,8 @@ class Meter:
 
     # drawing --------------------------------------------------------------
     def tick(self) -> None:
+        if self._closing:
+            return
         try:
             self._tick()
         except Exception:  # noqa: BLE001 - log it and keep the bar updating
@@ -1558,7 +1611,10 @@ class Meter:
                 continue
             s = p.snapshot()
             state = self.launchers.busy(url)
-            row.update(s, self.launchers.for_url(url), state, self.launchers.started_at.get(url))
+            if s["up"]:
+                self.launchers.failed.pop(url, None)
+            row.update(s, self.launchers.for_url(url), state, self.launchers.started_at.get(url),
+                       self.launchers.failed.get(url, ""))
             any_busy |= s["busy"]
             label = self.display_name(url)
             if state:
