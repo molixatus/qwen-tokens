@@ -1364,6 +1364,7 @@ class Meter:
         self._dialog: ServersDialog | None = None
         self._order: list[str] = []
         self._closing = False
+        self._dx = self._dy = None  # drag offset, set when a press on the bar starts a drag
 
         self.root = tk.Tk()
         self.root.title(APP_NAME)
@@ -1661,6 +1662,8 @@ class Meter:
         self._dx, self._dy = e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y()
 
     def drag(self, e) -> None:
+        if self._dx is None:  # the press landed on a button, not the bar
+            return
         self.root.geometry(f"+{e.x_root - self._dx}+{e.y_root - self._dy}")
 
     # drawing --------------------------------------------------------------
