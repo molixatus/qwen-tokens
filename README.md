@@ -63,7 +63,9 @@ That writes `dist\QwenTokens.exe`.
 
 Strata servers are detected automatically (from `/health`) and read from Strata's `/metrics`, the same numbers its Monitor tab shows: output speed, tokens generated, prompt-reading speed and context.
 
-On a Strata row the button is **■ Unload** / **▶ Load**: Unload asks Strata to give the GPU back (its server keeps running, and the next request loads the model again); Load loads it now. Strata refuses to unload while a prompt is running, and the notification says so. Starting and quitting Strata itself stays with the Strata app.
+On a Strata row the button is **■ Unload** / **▶ Load**: Unload asks Strata to give the GPU back (its server keeps running, and the next request loads the model again); Load loads it now. Strata refuses to unload while a prompt is running, and the notification says so.
+
+**Starting Strata:** if Strata is installed, the app adds a launcher for each model set up in Strata (`%LOCALAPPDATA%\Strata\launch\*.json`), started the way Strata starts it. When a Strata launcher and a llama-server launcher use the same port, **▶ Start** prefers Strata, and falls back to llama-server only if Strata's files are missing. It follows Strata's updates by itself. Set `"find_strata": false` in the config file to turn this off.
 
 ### Launchers
 

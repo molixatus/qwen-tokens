@@ -34,7 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.3.2"
+VERSION = "1.4.0"
 POLL_S = 0.5
 NAME_RETRY_S = 10
 FIND_EVERY_S = 30  # background auto-find interval
@@ -98,6 +98,8 @@ def load_config() -> dict:
     if cfg.get("total_resets") not in ("chat", "request", "manual"):
         cfg["total_resets"] = "chat"
     cfg["launchers"] = [lch for lch in cfg.get("launchers") or [] if isinstance(lch, dict) and lch.get("command")]
+    if cfg.get("find_strata", True):
+        cfg["launchers"] = with_strata(cfg["launchers"])
     return cfg
 
 
@@ -339,15 +341,17 @@ def launcher_url(command: str) -> str:
 
 def launcher_name(command: str) -> str:
     alias = re.search(r"(?:--alias|-a)[\s=]+\"?([^\s\"]+)", command)
-    model = re.search(r"(?:-m|--model)[\s=]+(\"[^\"]+\"|\S+)", command)
+    model = re.search(r"(?:-m|--model)[\s=]+(\"[^\"]+\.gguf\"|\S+\.gguf)", command, re.I)
     return short_model(alias.group(1) if alias else model.group(1) if model else "") or "llama-server"
 
 
 def missing_files(command: str, cwd: str | None) -> list[str]:
     """Model files (-m/--model, --mmproj, -md/--model-draft) in a llama-server command line that don't exist."""
     out = []
-    for m in re.finditer(r"(?:^|\s)(?:-m|--model|--mmproj|-md|--model-draft)[\s=]+(\"[^\"]+\"|\S+)", command):
+    for m in re.finditer(r"(?:^|\s)(?:-m|--model|--mmproj|-md|--model-draft|--config)[\s=]+(\"[^\"]+\"|\S+)", command):
         path = m.group(1).strip('"')
+        if m.group(0).strip().startswith(("-m", "--model")) and not path.lower().endswith(".gguf"):
+            continue  # "python -m module", not a model file
         if not os.path.isabs(path):
             path = os.path.join(cwd or os.getcwd(), path)
         if not os.path.exists(path):
@@ -373,6 +377,76 @@ def failure_reason(log_file: str) -> str:
     return re.sub(r"^[\d.]+\s+\w\s+\w*\s*", "", errors[-1]).strip()[:80] if errors else ""
 
 
+STRATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Strata")
+STRATA_CONTROL = re.compile(r"(Strata[\\/]components[\\/]control[\\/])([^\\/\"]+)", re.I)
+
+
+def strata_control_dir() -> str:
+    """The folder of Strata's active control server (it changes when Strata updates), or ""."""
+    base = os.path.join(STRATA_DIR, "components", "control")
+    try:
+        with open(os.path.join(base, "active.json"), encoding="utf-8") as f:
+            folder = json.load(f).get("folder") or ""
+    except (OSError, ValueError):
+        return ""
+    path = os.path.join(base, folder)
+    return path if folder and os.path.isfile(os.path.join(path, "python", "python.exe")) else ""
+
+
+def is_strata_launcher(lch: dict) -> bool:
+    return bool(STRATA_CONTROL.search(lch.get("command") or ""))
+
+
+def strata_launchers() -> list[dict]:
+    """Launchers for the models set up in Strata (%LOCALAPPDATA%\\Strata\\launch\\*.json), the way Strata starts them."""
+    control = strata_control_dir()
+    folder = os.path.join(STRATA_DIR, "launch")
+    if not control or not os.path.isdir(folder):
+        return []
+    out = []
+    for fn in sorted(os.listdir(folder)):
+        if not fn.endswith(".json") or fn.count(".") > 1:  # skip *.choices.json / *.tune.json
+            continue
+        path = os.path.join(folder, fn)
+        try:
+            with open(path, encoding="utf-8") as f:
+                prof = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(prof, dict) or not prof.get("exe"):
+            continue
+        port = int(prof.get("port") or 8080)
+        python = os.path.join(control, "python", "python.exe")
+        out.append({
+            "name": f"{short_model(prof.get('model_name') or fn[:-5])} (Strata)",
+            "command": f'"{python}" -m serve.server --engine strata --config "{path}" '
+                       f"--host 127.0.0.1 --port {port} --parallel 1",
+            "cwd": control,
+        })
+    return out
+
+
+def with_strata(launchers: list[dict]) -> list[dict]:
+    """Adds launchers for Strata's models, ahead of the others: Start prefers Strata for a port they share."""
+    have = {re.sub(r"\s+", " ", lch["command"]) for lch in launchers}
+    configs = {m.group(1).lower() for lch in launchers
+               for m in [re.search(r'--config\s+"([^"]+)"', lch["command"])] if m and is_strata_launcher(lch)}
+    new = [lch for lch in strata_launchers()
+           if re.sub(r"\s+", " ", lch["command"]) not in have
+           and re.search(r'--config\s+"([^"]+)"', lch["command"]).group(1).lower() not in configs]
+    return sorted(new + launchers, key=lambda lch: not is_strata_launcher(lch))
+
+
+def current_strata_paths(lch: dict) -> dict:
+    """A Strata launcher pointed at Strata's active control folder, in case Strata updated since it was saved."""
+    control = strata_control_dir()
+    if not control or not is_strata_launcher(lch):
+        return lch
+    folder = os.path.basename(control)
+    fix = lambda text: STRATA_CONTROL.sub(lambda m: m.group(1) + folder, text or "")  # noqa: E731
+    return {**lch, "command": fix(lch["command"]), "cwd": fix(lch.get("cwd")) or control}
+
+
 def safe_name(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "server"
 
@@ -388,10 +462,13 @@ class Launchers:
         self.failed: dict[str, str] = {}  # url -> why the last start failed (shown on the bar)
 
     def for_url(self, url: str) -> dict | None:
-        for lch in self.m.cfg["launchers"]:
-            if launcher_url(lch["command"]) == url:
+        """The launcher Start uses for a server address: the first listed (Strata comes first) whose files exist."""
+        matches = [lch for lch in self.m.cfg["launchers"] if launcher_url(lch["command"]) == url]
+        for lch in matches:
+            lch = current_strata_paths(lch)
+            if not missing_files(lch["command"], lch.get("cwd")) and (not is_strata_launcher(lch) or strata_control_dir()):
                 return lch
-        return None
+        return matches[0] if matches else None
 
     def busy(self, url: str) -> str:
         return self.state.get(url, "")
@@ -400,6 +477,7 @@ class Launchers:
         return os.path.join(LOG_DIR, f"{safe_name(lch.get('name') or launcher_name(lch['command']))}.log")
 
     def start(self, lch: dict) -> None:
+        lch = current_strata_paths(lch)
         url = launcher_url(lch["command"])
         name = lch.get("name") or launcher_name(lch["command"])
         if self.state.get(url):
@@ -1447,9 +1525,12 @@ class Meter:
         m.delete(0, "end")
         for label, fn, enabled in self.server_actions():
             m.add_command(label=label, command=fn, state="normal" if enabled else "disabled")
+        shown = set()
         for lch in self.cfg["launchers"]:  # launchers whose server row isn't showing a start entry
             url = launcher_url(lch["command"])
-            if url not in self._order:
+            if url not in self._order and url not in shown:
+                shown.add(url)
+                lch = self.launchers.for_url(url) or lch
                 m.add_command(label=f"Start {lch.get('name')}", command=lambda lc=lch: self.launchers.start(lc))
         if m.index("end") is not None:
             m.add_separator()
