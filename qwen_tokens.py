@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.8.2"
+VERSION = "1.8.3"
 POLL_S = 0.5
 NAME_RETRY_S = 10
 FIND_EVERY_S = 30  # background auto-find interval
@@ -434,14 +434,18 @@ def failure_reason(log_file: str) -> str:
         if re.search(r"mismatch between text model .* and mmproj|wrong mmproj", line, re.I):
             return "the --mmproj vision file is for a different model"
     for line in lines:
+        m = re.search(r"error: (unrecognized arguments?: .*)", line)  # Python's argparse (Strata's server)
+        if m:
+            return m.group(1).strip()[:200]
+    for line in lines:
         m = re.search(r"(?:error: )?(invalid argument|unknown argument|out of memory|unable to allocate)[^\n]*", line, re.I)
         if m:
-            return m.group(0).strip()[:80]
+            return m.group(0).strip()[:200]
     errors = [ln for ln in lines if re.search(r"\s(E|error)\s|error:", ln)]
     # the server's last lines only say it gave up; the first error says why
     generic = re.compile(r"exiting due to|failed to load model|cleaning up|load_model: failed", re.I)
     useful = [ln for ln in errors if not generic.search(ln)] or errors
-    return re.sub(r"^[\d.]+\s+\w\s+\w*\s*", "", useful[0]).strip()[:80] if useful else ""
+    return re.sub(r"^[\d.]+\s+\w\s+\w*\s*", "", useful[0]).strip()[:200] if useful else ""
 
 
 STRATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Strata")
@@ -584,9 +588,59 @@ def parse_args(text: str) -> list[str]:
     return out
 
 
-def can_run(lch: dict) -> bool:
+_STRATA_FLAGS: dict[str, set[str]] = {}
+
+
+def strata_server_flags() -> set[str]:
+    """The options Strata's server (serve.server) takes, read from its source; empty if it can't be read."""
+    control = strata_control_dir()
+    if control not in _STRATA_FLAGS:
+        try:
+            with open(os.path.join(control, "serve", "server.py"), encoding="utf-8") as f:
+                _STRATA_FLAGS[control] = set(re.findall(r'add_argument\(\s*"(--[\w-]+)"', f.read()))
+        except OSError:
+            _STRATA_FLAGS[control] = set()
+    return _STRATA_FLAGS[control]
+
+
+def strata_bad_flags(command: str) -> list[str]:
+    """Options in a Strata launcher's command that Strata's server doesn't take (it refuses to start on them),
+    e.g. `strata launch` options such as --mtp or --context."""
+    known = strata_server_flags()
+    if not known:
+        return []
+    flags = [t.split("=")[0] for t in split_command(command) if t.startswith("--")]
+    return [f for f in flags if not any(k.startswith(f) for k in known)]  # the server takes unique prefixes too
+
+
+def without_flags(command: str, bad: list[str]) -> str:
+    """The command with those options and their values removed."""
+    out, skip = [], False
+    for t in split_command(command):
+        if t.startswith("--"):
+            skip = t.split("=")[0] in bad
+        if not skip:
+            out.append(t)
+    return " ".join(out)
+
+
+def launcher_problem(lch: dict) -> str:
+    """Why a launcher can't start as it is, briefly, or ""."""
     lch = current_strata_paths(lch)
-    return not missing_files(lch["command"], lch.get("cwd")) and (not is_strata_launcher(lch) or bool(strata_control_dir()))
+    missing = missing_files(lch["command"], lch.get("cwd"))
+    if missing:
+        return f"missing {os.path.basename(missing[0])}"
+    if is_strata_launcher(lch):
+        if not strata_control_dir():
+            return "Strata not found"
+        bad = strata_bad_flags(lch["command"])
+        if bad:
+            return f"unknown options: {' '.join(bad)}"  # Strata's server refuses to start with them
+    return ""
+
+
+def can_run(lch: dict) -> bool:
+    return not launcher_problem(lch)
 
 
 def preferred_launcher(launchers: list[dict], url: str) -> dict | None:
@@ -646,10 +700,9 @@ class Launchers:
         self.active[url] = lch
         self.m.ensure_row(url)
         log_file = self.log_path(lch)
-        missing = missing_files(lch["command"], lch.get("cwd"))
-        if missing:
-            self.done(url, f"{name} can't start: file not found: {missing[0]}",
-                      fail=f"file not found: {os.path.basename(missing[0])}")
+        why = launcher_problem(lch)
+        if why:
+            self.done(url, f"{name} can't start: {why}. Fix it in Servers & launchers.", fail=why)
             return
 
         def work():
@@ -1394,6 +1447,10 @@ class LauncherDialog:
                 return "The script doesn't start a server: run it with & (for example & $LlamaServer ...)."
         else:
             program = split_command(c)[0].strip('"')
+            bad = strata_bad_flags(c) if STRATA_CONTROL.search(c) else []
+            if bad:
+                return (f"Strata's server doesn't take {' '.join(bad)} (they're options of the strata launch command). "
+                        "Leave them out, and set engine options in the Strata profile.")
         if os.path.isabs(program) and not os.path.isfile(program):
             return f"Program not found: {program}"
         missing = missing_files(c, self.cwd.get().strip() or None)
@@ -1464,10 +1521,15 @@ class StrataDialog:
         self.text.bind("<KeyRelease>", lambda _e: self.highlight())
         self.highlight()
 
-        self.info = tk.Label(w, text="Save writes the profile now (a copy of the old one is kept in "
-                                     f"{os.path.join(CONFIG_DIR, 'strata-backups')}). It's used from the next start, "
-                                     "by this app and by Strata.",
-                             bg=BG, fg=DIM, font=FONT_SMALL, anchor="w", justify="left", wraplength=720)
+        text = ("Save writes the profile now (a copy of the old one is kept in "
+                f"{os.path.join(CONFIG_DIR, 'strata-backups')}). Strata reads it when its server starts.")
+        self.bad = strata_bad_flags(launcher["command"])
+        if self.bad:
+            text = (f"⚠ This launcher's command line has options Strata's server doesn't take, so it can't start: "
+                    f"{' '.join(self.bad)}. They're options of the strata launch command; Save removes them. "
+                    "Engine settings go in the list above; drafting (MTP) is set in Strata itself.\n\n" + text)
+        self.info = tk.Label(w, text=text, bg=BG, fg=YELLOW if self.bad else DIM, font=FONT_SMALL, anchor="w",
+                             justify="left", wraplength=720)
         self.info.grid(row=7, column=0, columnspan=2, sticky="we", pady=(0, 10))
         btns = tk.Frame(w, bg=BG)
         btns.grid(row=8, column=0, columnspan=2, sticky="e")
@@ -1522,7 +1584,7 @@ class StrataDialog:
         except (OSError, ValueError) as e:
             self.info.config(text=f"✗ Couldn't save the profile: {e}", fg=RED)
             return
-        command = re.sub(r"--port\s+\d+", f"--port {port}", self.original["command"])
+        command = re.sub(r"--port\s+\d+", f"--port {port}", without_flags(self.original["command"], self.bad))
         lch = {**self.original, "name": self.name.get().strip() or self.original.get("name"), "command": command}
         if changed:
             log.info("saved Strata profile %s", self.path)
@@ -1546,8 +1608,8 @@ class ServersDialog:
         w.columnconfigure(0, weight=1)
 
         tk.Label(w, text="Servers and launchers", bg=BG, fg=FG, font=FONT).grid(row=0, column=0, sticky="w")
-        tk.Label(w, text="Each port, with the launchers that start it. ★ marks the one ▶ Start runs; "
-                         "the others get their own Start rows on the bar.",
+        tk.Label(w, text="Each port, with the launchers that start it. The bar shows the one marked ★; "
+                         "start the others from the bar's right-click menu.",
                  bg=BG, fg=DIM, font=FONT_SMALL, justify="left").grid(row=1, column=0, sticky="w")
 
         style = ttk.Style(w)
@@ -1647,13 +1709,13 @@ class ServersDialog:
             for lch in lchs:
                 kind = "Strata" if is_strata_launcher(lch) else "Script" if is_script(lch["command"]) else "Command"
                 tags = ()
-                if not can_run(lch):
-                    missing = missing_files(current_strata_paths(lch)["command"], lch.get("cwd"))
-                    info, tags = (f"missing {os.path.basename(missing[0])}" if missing else "Strata not found"), ("bad",)
+                why = launcher_problem(lch)
+                if why:
+                    info, tags = why, ("bad",)
                 elif lch is pref:
                     info = "▶ Start runs this"
                 else:
-                    info, tags = "own Start row", ("dim",)
+                    info, tags = "in the right-click menu", ("dim",)
                 name = lch.get("name") or launcher_name(lch["command"])
                 item = t.insert(port, "end", text=f"{'★' if lch is pref else '  '}  {name}",
                                 values=(lch.get("short") or "", kind, info), tags=tags)
@@ -1827,7 +1889,7 @@ class ServersDialog:
             copy["command"] = lch["command"].replace(f'"{src}"', f'"{dst}"')
         self.launchers.insert(self.launchers.index(lch) + 1, copy)
         self.render(select=copy)
-        self.say(f"✓ Copied as “{copy['name']}”. Edit it to try different settings; it gets its own Start row.")
+        self.say(f"✓ Copied as “{copy['name']}”. Edit it to try different settings, and ★ it to put it on the bar.")
         self.open_editor(copy)
 
     def make_default(self) -> None:
@@ -1918,10 +1980,9 @@ class ServersDialog:
 class Row:
     """One server's line on the bar. All rows share one grid, so their columns line up."""
 
-    def __init__(self, meter: "Meter", url: str, launcher: dict | None = None):
+    def __init__(self, meter: "Meter", url: str):
         self.m = meter
         self.url = url
-        self.fixed = launcher  # an extra launcher's row: it starts this one, not the port's preferred launcher
         f = meter.rows
         self.dot = tk.Label(f, text="●", bg=BG, fg=DIM, font=FONT_DIM)
         self.name = tk.Label(f, text="", bg=BG, fg=DIM, font=FONT_SMALL)
@@ -1966,7 +2027,7 @@ class Row:
             else:
                 self._armed_until = time.monotonic() + 3
         elif self._action == "start":
-            lch = self.fixed or self.m.launchers.for_url(self.url)
+            lch = self.m.launchers.for_url(self.url)
             if lch:
                 self.m.launchers.start(lch)
         elif self._action == "load":
@@ -1980,18 +2041,6 @@ class Row:
     def set_button(self, action: str | None, text: str, color: str) -> None:
         self._action, self._btn_fg = action, color
         self.btn.config(text=text, fg=color, cursor="hand2" if action else "")
-
-    def update_extra(self) -> None:
-        """An extra launcher for a port whose server isn't running: its name and ▶ Start."""
-        self.target = self.fixed
-        self.full_name = self.fixed.get('name') or launcher_name(self.fixed['command'])
-        self.name.config(text=f"{self.m.launcher_label(self.fixed)} {port_of(self.url)}")
-        self.dot.config(fg=DIM)
-        self.speed.config(text="stopped", fg=DIM)
-        for w in (self.total, self.pp, self.ctx):
-            w.config(text="")
-        self.bar.delete("all")
-        self.set_button("start", "▶ Start", GREEN)
 
     def update(self, s: dict, launcher: dict | None, state: str, started_at: float | None, failed: str = "") -> None:
         run = self.m.running_launcher(self.url, s) if s["up"] else launcher
@@ -2046,7 +2095,8 @@ class Row:
         if not s["up"]:
             if failed and not state:
                 self.dot.config(fg=RED)
-                self.speed.config(text=f"didn't start: {failed}", fg=RED)
+                why = failed if len(failed) <= 44 else failed[:43].rstrip() + "…"  # the whole reason: tray message and log
+                self.speed.config(text=f"didn't start: {why}", fg=RED)
                 for w in (self.total, self.pp, self.ctx):
                     w.config(text="")
                 return
@@ -2080,8 +2130,6 @@ class Meter:
         self.found: set[str] = set()  # running servers found automatically (not pinned)
         self._dialog: ServersDialog | None = None
         self._order: list[str] = []
-        self.extra_rows: dict[tuple[str, str], Row] = {}  # (url, launcher name) -> row of a port's other launchers
-        self._extras_shown: list[tuple[str, str]] = []
         self._closing = False
         self._was_up: dict[str, bool] = {}
         self._dx = self._dy = None  # drag offset, set when a press on the bar starts a drag
@@ -2127,31 +2175,6 @@ class Meter:
         urls += sorted(self.found, key=lambda u: (port_of(u), u))
         return list(dict.fromkeys(urls))
 
-    def extra_launchers(self, url: str) -> list[dict]:
-        """The launchers for a port other than the one its row's ▶ Start uses."""
-        preferred = (self.launchers.for_url(url) or {}).get("name")
-        out, seen = [], {preferred}
-        for lch in self.cfg["launchers"]:
-            if launcher_url(lch["command"]) == url and lch.get("name") not in seen:
-                seen.add(lch.get("name"))
-                out.append(lch)
-        return out
-
-    def sync_extra_rows(self) -> None:
-        want = {(url, lch.get("name")): lch for url in self._order for lch in self.extra_launchers(url)}
-        for key in list(self.extra_rows):
-            if key not in want:
-                self.extra_rows.pop(key).destroy()
-        for key, lch in want.items():
-            if key in self.extra_rows:
-                self.extra_rows[key].fixed = lch
-                continue
-            row = Row(self, key[0], lch)
-            for w in row.widgets:
-                if w is not row.btn:
-                    self.bind_bar(w)
-            self.extra_rows[key] = row
-
     def sync_rows(self) -> None:
         urls = self.row_order()
         for url in list(self.pollers):
@@ -2167,7 +2190,6 @@ class Meter:
                         self.bind_bar(w)
                 self.row_widgets[url] = row
         self._order = urls
-        self.sync_extra_rows()
         self.relayout()
         self.tray.refresh()
 
@@ -2246,7 +2268,7 @@ class Meter:
         return self.launcher_label(lch) if lch else port_of(url)
 
     def row_at(self, widget) -> "Row | None":
-        for row in list(self.row_widgets.values()) + list(self.extra_rows.values()):
+        for row in self.row_widgets.values():
             if widget in row.widgets:
                 return row
         return None
@@ -2299,18 +2321,11 @@ class Meter:
     def relayout(self) -> None:
         self.empty.grid_forget()
         compact = bool(self.cfg["compact"])
-        for row in self.extra_rows.values():
-            for w in row.widgets:
-                w.grid_forget()
         i = 0
         for url in self._order:
             if url in self.row_widgets:
                 self.row_widgets[url].layout(i, compact=compact)
                 i += 1
-            for key in self._extras_shown:
-                if key[0] == url and key in self.extra_rows:
-                    self.extra_rows[key].layout(i, compact=compact)
-                    i += 1
         if not self._order:
             self.empty.grid(row=0, column=0)
 
@@ -2514,7 +2529,7 @@ class Meter:
             self.auto_find(report=False)
         self.forget_stale()
 
-        lines, any_busy, shown = [], False, []
+        lines, any_busy = [], False
         for url in self._order:
             p, row = self.pollers.get(url), self.row_widgets.get(url)
             if not p or not row:
@@ -2528,12 +2543,6 @@ class Meter:
             self._was_up[url] = s["up"]
             row.update(s, self.launchers.active.get(url) if state else self.launchers.for_url(url), state,
                        self.launchers.started_at.get(url), self.launchers.failed.get(url, ""))
-            if not s["up"] and not state:
-                for lch in self.extra_launchers(url):
-                    key = (url, lch.get("name"))
-                    if key in self.extra_rows:
-                        shown.append(key)
-                        self.extra_rows[key].update_extra()
             any_busy |= s["busy"]
             label = self.display_name(url)
             if state:
@@ -2546,9 +2555,6 @@ class Meter:
             else:
                 lines.append(f"{label}: stopped")
         self.tray.set_status("\n".join(lines) or f"{APP_NAME}: no server running", any_busy)
-        if shown != self._extras_shown:  # an extra launcher's row appears or goes when its port's server stops or starts
-            self._extras_shown = shown
-            self.relayout()
 
 
 # --------------------------------------------------------------------------- main

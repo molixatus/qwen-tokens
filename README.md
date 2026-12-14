@@ -67,6 +67,8 @@ On a Strata row the button is **■ Unload** / **▶ Load**: Unload asks Strata 
 
 **Starting Strata:** if Strata is installed, the app adds a launcher for each model set up in Strata (`%LOCALAPPDATA%\Strata\launch\*.json`), started the way Strata starts it. When a Strata launcher and a llama-server launcher use the same port, **▶ Start** prefers Strata (unless you mark another launcher ★), and falls back to llama-server only if Strata's files are missing. It follows Strata's updates by itself. Set `"find_strata": false` in the config file to turn this off.
 
+A Strata launcher's command runs Strata's server (`python -m serve.server`), which takes only its own options: `strata launch` options such as `--mtp`, `--drafting`, `--context` or `--vision` make it refuse to start. The app flags a launcher with such options and won't start it; saving it in its window removes them. Set engine options in the profile instead, and drafting in Strata itself.
+
 **Editing a Strata launcher** edits its Strata launch profile (`%LOCALAPPDATA%\Strata\launch\<name>.json`) directly: its port and its engine options (the profile's `"args"`), one option per line. Strata treats options changed this way as your own (`user_args`), so its setup and the Strata app keep them. Save writes the file right away. Strata reads it only when its server starts (Load doesn't re-read it), so if that server is running, the window offers **Restart now**; the bar's right-click menu also has **Restart**. A copy of the old file is kept in `%APPDATA%\QwenTokens\strata-backups`. **Open the file** opens it in your JSON editor. **Duplicate** on a Strata launcher copies its profile to `%APPDATA%\QwenTokens\strata\`, so each copy keeps its own settings and Strata's own list stays unchanged.
 
 ### Launchers
@@ -77,7 +79,7 @@ A launcher is the `llama-server` command line that starts a server. Set them up 
 Port / launcher                             Short name        Type
 ▾ :8080    127.0.0.1                                                   running · ctx 128K
    ★  qwen4-35b-a3b-ud-q4_k_xl (Strata)       qwen4-q4-strata   Strata    ▶ Start runs this
-      qwen4-35b-a3b-ud-q4_k_xl (llamaserver)                    Script    own Start row
+      qwen4-35b-a3b-ud-q4_k_xl (llamaserver)                    Script    in the right-click menu
 ▾ :8081    127.0.0.1                                                   offline
    ★  qwen4-35b-a3b-ud-iq3_xxs (Strata)       qwen4-iq3-strata  Strata    ▶ Start runs this
 ```
@@ -99,7 +101,7 @@ Port / launcher                             Short name        Type
   ```
 
   Saving checks the script with PowerShell's own syntax check, and checks that the program and model files exist. Simple assignments like `$ModelPath = "..."` are filled in so the window can show the port and model. Stop shuts down the server and the script together.
-- **Several launchers per port** let you keep different configurations side by side: **Duplicate** copies the selected launcher (named `… (2)`) and opens it for editing. **★ Use for Start** picks the one the port's **▶ Start** runs; without a ★ it's the first one, which is Strata if there's a Strata launcher. A ★ launcher whose files are missing is skipped. Each of the others gets its own row underneath with its own **▶ Start**, shown while that port's server isn't running. They're also in the right-click menu.
+- **Several launchers per port** let you keep different configurations side by side: **Duplicate** copies the selected launcher (named `… (2)`) and opens it for editing. **★ Use for Start** picks the one the port's **▶ Start** runs; without a ★ it's the first one, which is Strata if there's a Strata launcher. A ★ launcher whose files are missing is skipped. The bar shows each port's ★ launcher; start the others from the right-click menu (**Start …**, or **Switch to …** while another server holds the port).
 - The server's output goes to `%APPDATA%\QwenTokens\logs\<name>.log`.
 - A launcher's server always has a row, so it can be started when it isn't running.
 
