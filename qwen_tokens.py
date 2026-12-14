@@ -34,7 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.5.2"
+VERSION = "1.5.3"
 POLL_S = 0.5
 NAME_RETRY_S = 10
 FIND_EVERY_S = 30  # background auto-find interval
@@ -418,8 +418,18 @@ def failure_reason(log_file: str) -> str:
     for line in lines:
         if re.search(r"address already in use|bind.*fail|couldn't bind", line, re.I):
             return "port already in use"
+    for line in lines:
+        if re.search(r"mismatch between text model .* and mmproj|wrong mmproj", line, re.I):
+            return "the --mmproj vision file is for a different model"
+    for line in lines:
+        m = re.search(r"(?:error: )?(invalid argument|unknown argument|out of memory|unable to allocate)[^\n]*", line, re.I)
+        if m:
+            return m.group(0).strip()[:80]
     errors = [ln for ln in lines if re.search(r"\s(E|error)\s|error:", ln)]
-    return re.sub(r"^[\d.]+\s+\w\s+\w*\s*", "", errors[-1]).strip()[:80] if errors else ""
+    # the server's last lines only say it gave up; the first error says why
+    generic = re.compile(r"exiting due to|failed to load model|cleaning up|load_model: failed", re.I)
+    useful = [ln for ln in errors if not generic.search(ln)] or errors
+    return re.sub(r"^[\d.]+\s+\w\s+\w*\s*", "", useful[0]).strip()[:80] if useful else ""
 
 
 STRATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Strata")
