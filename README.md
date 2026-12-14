@@ -67,6 +67,8 @@ On a Strata row the button is **■ Unload** / **▶ Load**: Unload asks Strata 
 
 **Starting Strata:** if Strata is installed, the app adds a launcher for each model set up in Strata (`%LOCALAPPDATA%\Strata\launch\*.json`), started the way Strata starts it. When a Strata launcher and a llama-server launcher use the same port, **▶ Start** prefers Strata (unless you mark another launcher ★), and falls back to llama-server only if Strata's files are missing. It follows Strata's updates by itself. Set `"find_strata": false` in the config file to turn this off.
 
+**Editing a Strata launcher** edits its Strata launch profile (`%LOCALAPPDATA%\Strata\launch\<name>.json`) directly: its port and its engine options (the profile's `"args"`), one option per line. Strata treats options changed this way as your own (`user_args`), so its setup and the Strata app keep them. Save writes the file right away, and the change applies from the next start, whether the app or Strata starts it. A copy of the old file is kept in `%APPDATA%\QwenTokens\strata-backups`. **Open the file** opens it in your JSON editor. **Duplicate** on a Strata launcher copies its profile to `%APPDATA%\QwenTokens\strata\`, so each copy keeps its own settings and Strata's own list stays unchanged.
+
 ### Launchers
 
 A launcher is the `llama-server` command line that starts a server. Set them up in right-click → **Servers & launchers…**, which lists each port with the launchers that start it underneath:
@@ -101,6 +103,10 @@ A launcher is the `llama-server` command line that starts a server. Set them up 
 - A launcher's server always has a row, so it can be started when it isn't running.
 
 The app doesn't stop servers when it quits; they keep running until you stop them.
+
+### Short names
+
+Right-click a row → **Short name for …** to show a shorter name, such as `Q4 XL`, on the bar, in the menus and in the tray. Launcher windows have a **Short name on the bar** box too; it also names the launcher's model on its port's row once the server runs, unless that model already has a short name.
 
 ### Tray icon
 

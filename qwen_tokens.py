@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 POLL_S = 0.5
 NAME_RETRY_S = 10
 FIND_EVERY_S = 30  # background auto-find interval
@@ -80,6 +80,7 @@ DEFAULTS = {
     "topmost": True,
     "visible": True,
     "total_resets": "chat",  # "chat": when a new chat starts; "request": every request; "manual": only on demand
+    "short_names": {},  # full model or launcher name -> the shorter name shown on the bar
 }
 
 
@@ -99,6 +100,8 @@ def load_config() -> dict:
     if cfg.get("total_resets") not in ("chat", "request", "manual"):
         cfg["total_resets"] = "chat"
     cfg["launchers"] = [lch for lch in cfg.get("launchers") or [] if isinstance(lch, dict) and lch.get("command")]
+    names = cfg.get("short_names")
+    cfg["short_names"] = {str(k): str(v) for k, v in names.items() if v} if isinstance(names, dict) else {}
     if cfg.get("find_strata", True):
         cfg["launchers"] = with_strata(cfg["launchers"])
     return cfg
@@ -501,6 +504,67 @@ def current_strata_paths(lch: dict) -> dict:
     folder = os.path.basename(control)
     fix = lambda text: STRATA_CONTROL.sub(lambda m: m.group(1) + folder, text or "")  # noqa: E731
     return {**lch, "command": fix(lch["command"]), "cwd": fix(lch.get("cwd")) or control}
+
+
+def strata_profile(lch: dict) -> str:
+    """The launch profile (JSON) a Strata launcher starts, or ""."""
+    m = re.search(r'--config\s+"([^"]+)"', lch.get("command") or "")
+    return m.group(1) if m and is_strata_launcher(lch) else ""
+
+
+def read_profile(path: str) -> dict:
+    with open(path, encoding="utf-8") as f:
+        prof = json.load(f)
+    if not isinstance(prof, dict):
+        raise ValueError("not a Strata launch profile")
+    return prof
+
+
+def write_profile(path: str, prof: dict) -> None:
+    """Writes a Strata launch profile the way Strata does (1-space indent), keeping a copy of the old one."""
+    backup = os.path.join(CONFIG_DIR, "strata-backups")
+    os.makedirs(backup, exist_ok=True)
+    if os.path.isfile(path):
+        stem = os.path.splitext(os.path.basename(path))[0]
+        with open(path, encoding="utf-8") as f, \
+                open(os.path.join(backup, f"{stem}.{time.strftime('%Y%m%d-%H%M%S')}.json"), "w", encoding="utf-8") as b:
+            b.write(f.read())
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(prof, f, indent=1)
+    os.replace(tmp, path)
+
+
+def model_key(lch: dict) -> str:
+    """The model name a launcher's server reports once it runs (what its row shows then)."""
+    path = strata_profile(lch)
+    if path:
+        try:
+            return short_model(read_profile(path).get("model_name") or "")
+        except (OSError, ValueError):
+            return ""
+    return launcher_name(lch["command"])
+
+
+def format_args(args: list) -> str:
+    """Strata's engine options, one option and its values per line."""
+    groups: list[list[str]] = []
+    for a in (str(x) for x in args):
+        if a.startswith("--") or not groups:
+            groups.append([a])
+        else:
+            groups[-1].append(a)
+    quote = lambda t: f'"{t}"' if not t or re.search(r"\s", t) else t  # noqa: E731
+    return "\n".join(" ".join(quote(t) for t in g) for g in groups)
+
+
+def parse_args(text: str) -> list[str]:
+    out = []
+    for line in text.splitlines():
+        line = line.strip().rstrip("`").strip()
+        if line and not line.startswith("#"):
+            out += [t[1:-1] if len(t) > 1 and t[0] == t[-1] == '"' else t for t in split_command(line)]
+    return out
 
 
 def can_run(lch: dict) -> bool:
@@ -1096,6 +1160,55 @@ CMD_COLORS = {"program": "#7aa2f7", "flag": "#e27ae0", "string": "#9ece6a", "var
               "tick": "#6b7280"}
 
 
+def name_fields(w, parent: "ServersDialog", name: str) -> tuple[tk.StringVar, tk.StringVar]:
+    """The Name and Short name boxes at the top of a launcher window (grid rows 0-1)."""
+    f = tk.Frame(w, bg=BG)
+    f.grid(row=0, column=0, columnspan=2, sticky="we", pady=(0, 8))
+    f.columnconfigure(0, weight=1)
+    tk.Label(f, text="Name", bg=BG, fg=DIM, font=FONT_SMALL).grid(row=0, column=0, sticky="w")
+    tk.Label(f, text="Short name on the bar (optional)", bg=BG, fg=DIM, font=FONT_SMALL).grid(
+        row=0, column=1, sticky="w", padx=(10, 0))
+    full, short = tk.StringVar(value=name), tk.StringVar(value=parent.short_names.get(name, ""))
+    styled_entry(f, full).grid(row=1, column=0, sticky="we", ipady=4, pady=(2, 0))
+    e = styled_entry(f, short)
+    e.config(width=22)
+    e.grid(row=1, column=1, sticky="we", ipady=4, pady=(2, 0), padx=(10, 0))
+    return full, short
+
+
+class ShortNameDialog:
+    """Right-click -> Short name: a shorter name for a model or launcher on the bar, the menus and the tray."""
+
+    def __init__(self, meter: "Meter", full: str):
+        self.m, self.full = meter, full
+        self.win = w = new_window(meter, "short name")
+        tk.Label(w, text=f"Short name for {full}", bg=BG, fg=FG, font=FONT_DIM).grid(row=0, column=0, sticky="w")
+        tk.Label(w, text="Shown on the bar, in the menus and in the tray. Leave it empty to show the full name.",
+                 bg=BG, fg=DIM, font=FONT_SMALL).grid(row=1, column=0, sticky="w")
+        self.var = tk.StringVar(value=meter.cfg["short_names"].get(full, ""))
+        e = styled_entry(w, self.var)
+        e.grid(row=2, column=0, sticky="we", ipady=4, pady=(8, 12))
+        e.bind("<Return>", lambda _e: self.save())
+        btns = tk.Frame(w, bg=BG)
+        btns.grid(row=3, column=0, sticky="e")
+        styled_button(btns, "Cancel", w.destroy).pack(side="left")
+        styled_button(btns, "Save", self.save, primary=True).pack(side="left", padx=(6, 0))
+        w.bind("<Escape>", lambda _e: w.destroy())
+        show_window(w, e)
+        e.select_range(0, "end")
+
+    def save(self) -> None:
+        names = self.m.cfg["short_names"]
+        value = self.var.get().strip()
+        if value and value != self.full:
+            names[self.full] = value
+        else:
+            names.pop(self.full, None)
+        self.m.save()
+        self.m.tray.refresh()
+        self.win.destroy()
+
+
 class LauncherDialog:
     """Add or edit one launcher: a name and the command line that starts the server."""
 
@@ -1106,9 +1219,7 @@ class LauncherDialog:
         self.win = w = new_window(parent.m, f"launcher for {port_of(self.port)}" if self.port else "launcher")
         lch = launcher or {"name": "", "command": "", "cwd": ""}
 
-        tk.Label(w, text="Name", bg=BG, fg=DIM, font=FONT_SMALL).grid(row=0, column=0, sticky="w")
-        self.name = tk.StringVar(value=lch.get("name", ""))
-        styled_entry(w, self.name).grid(row=1, column=0, columnspan=2, sticky="we", ipady=4, pady=(2, 8))
+        self.name, self.short = name_fields(w, parent, lch.get("name", ""))
 
         tk.Label(w, text="Command line or PowerShell script that starts the server", bg=BG, fg=DIM,
                  font=FONT_SMALL).grid(row=2, column=0, columnspan=2, sticky="w")
@@ -1229,7 +1340,126 @@ class LauncherDialog:
             return
         lch = {**(self.original or {}), "name": self.name.get().strip() or launcher_name(c), "command": c,
                "cwd": self.cwd.get().strip()}
-        self.parent.put_launcher(self.original, lch)
+        self.parent.put_launcher(self.original, lch, self.short.get().strip())
+        self.win.destroy()
+
+
+class StrataDialog:
+    """Edit a Strata launcher's launch profile (%LOCALAPPDATA%\\Strata\\launch\\<name>.json) itself: its port and engine
+    options. Strata keeps options changed by hand as the person's own (user_args), so its setup won't undo them."""
+
+    def __init__(self, parent: "ServersDialog", launcher: dict):
+        self.parent = parent
+        self.original = launcher
+        self.path = strata_profile(launcher)
+        self.prof = read_profile(self.path)
+        self.win = w = new_window(parent.m, f"Strata profile {os.path.basename(self.path)}")
+        self.name, self.short = name_fields(w, parent, launcher.get("name", ""))
+
+        head = tk.Frame(w, bg=BG)
+        head.grid(row=2, column=0, columnspan=2, sticky="we")
+        tk.Label(head, text="Strata launch profile", bg=BG, fg=DIM, font=FONT_SMALL).pack(side="left")
+        link = tk.Label(head, text="Open the file", bg=BG, fg=DIM, font=FONT_SMALL, cursor="hand2")
+        link.pack(side="right")
+        link.bind("<Button-1>", lambda _e: os.startfile(self.path))
+        tk.Label(w, text=self.path, bg=BG, fg=FG, font=FONT_SMALL, anchor="w", justify="left", wraplength=720).grid(
+            row=3, column=0, columnspan=2, sticky="we", pady=(2, 8))
+
+        pf = tk.Frame(w, bg=BG)
+        pf.grid(row=4, column=0, columnspan=2, sticky="we", pady=(0, 8))
+        tk.Label(pf, text="Port", bg=BG, fg=DIM, font=FONT_SMALL).pack(side="left")
+        self.port = tk.StringVar(value=str(self.prof.get("port") or port_of(launcher_url(launcher["command"])).lstrip(":")))
+        e = styled_entry(pf, self.port)
+        e.config(width=8)
+        e.pack(side="left", padx=(8, 0), ipady=3)
+        model = self.prof.get("model_name") or ""
+        tk.Label(pf, text=f"model {model}" if model else "", bg=BG, fg=DIM, font=FONT_SMALL).pack(side="left", padx=(16, 0))
+
+        tk.Label(w, text="Engine options, one per line (the profile's \"args\")", bg=BG, fg=DIM,
+                 font=FONT_SMALL).grid(row=5, column=0, columnspan=2, sticky="w")
+        box = tk.Frame(w, bg=BG)
+        box.grid(row=6, column=0, columnspan=2, sticky="we", pady=(2, 8))
+        self.text = tk.Text(box, width=96, height=20, font=("Consolas", 10), bg=BAR_BG, fg=FG, insertbackground=FG,
+                            relief="flat", wrap="none", undo=True, highlightthickness=1, highlightcolor=GREEN,
+                            highlightbackground=SEP, padx=8, pady=6)
+        ys = tk.Scrollbar(box, orient="vertical", command=self.text.yview)
+        xs = tk.Scrollbar(box, orient="horizontal", command=self.text.xview)
+        self.text.config(yscrollcommand=ys.set, xscrollcommand=xs.set)
+        self.text.grid(row=0, column=0, sticky="nsew")
+        ys.grid(row=0, column=1, sticky="ns")
+        xs.grid(row=1, column=0, sticky="we")
+        box.columnconfigure(0, weight=1)
+        for tag, color in CMD_COLORS.items():
+            self.text.tag_configure(tag, foreground=color)
+        self.text.insert("1.0", format_args(self.prof.get("args") or []))
+        self.text.bind("<KeyRelease>", lambda _e: self.highlight())
+        self.highlight()
+
+        self.info = tk.Label(w, text="Save writes the profile now (a copy of the old one is kept in "
+                                     f"{os.path.join(CONFIG_DIR, 'strata-backups')}). It's used from the next start, "
+                                     "by this app and by Strata.",
+                             bg=BG, fg=DIM, font=FONT_SMALL, anchor="w", justify="left", wraplength=720)
+        self.info.grid(row=7, column=0, columnspan=2, sticky="we", pady=(0, 10))
+        btns = tk.Frame(w, bg=BG)
+        btns.grid(row=8, column=0, columnspan=2, sticky="e")
+        styled_button(btns, "Cancel", w.destroy).pack(side="left")
+        styled_button(btns, "Save", self.save, primary=True).pack(side="left", padx=(6, 0))
+        w.bind("<Escape>", lambda _e: w.destroy())
+        show_window(w, self.text)
+
+    def highlight(self) -> None:
+        t = self.text
+        for tag in CMD_COLORS:
+            t.tag_remove(tag, "1.0", "end")
+        for n, line in enumerate(t.get("1.0", "end-1c").split("\n"), start=1):
+            if line.lstrip().startswith("#"):
+                t.tag_add("comment", f"{n}.0", f"{n}.end")
+                continue
+            for m in CMD_TOKEN.finditer(line):
+                tok, a, b = m.group(0), f"{n}.{m.start()}", f"{n}.{m.end()}"
+                if tok.startswith("--"):
+                    t.tag_add("flag", a, b)
+                elif tok.startswith('"') or "\\" in tok:
+                    t.tag_add("string", a, b)
+
+    def problem(self, args: list[str], port: str) -> str:
+        if not port.isdigit() or not 0 < int(port) < 65536:
+            return "Enter a port number, for example 8080."
+        if not args:
+            return "Enter the engine options."
+        if not args[0].startswith("--"):
+            return f"The first line should start with an option (--name), not {args[0]}."
+        for a in args:
+            if re.match(r"^[A-Za-z]:\\", a) and not os.path.exists(a):
+                return f"File not found: {a}"
+        taken = [lch for lch in self.parent.launchers if lch is not self.original
+                 and strata_profile(lch).lower() == self.path.lower()]
+        if taken and str(self.prof.get("port")) != port:
+            return f"“{taken[0].get('name')}” starts this profile too; change the port there as well, or Duplicate first."
+        return ""
+
+    def save(self) -> None:
+        args, port = parse_args(self.text.get("1.0", "end-1c")), self.port.get().strip()
+        why = self.problem(args, port)
+        if why:
+            self.info.config(text=f"✗ {why}", fg=RED)
+            return
+        try:
+            prof = read_profile(self.path)  # again: Strata may have written it since this window opened
+            changed = [str(a) for a in prof.get("args") or []] != args or str(prof.get("port")) != port
+            if changed:
+                prof["args"], prof["port"] = args, int(port)
+                write_profile(self.path, prof)
+        except (OSError, ValueError) as e:
+            self.info.config(text=f"✗ Couldn't save the profile: {e}", fg=RED)
+            return
+        command = re.sub(r"--port\s+\d+", f"--port {port}", self.original["command"])
+        lch = {**self.original, "name": self.name.get().strip() or self.original.get("name"), "command": command}
+        self.parent.put_launcher(self.original, lch, self.short.get().strip())
+        if changed:
+            log.info("saved Strata profile %s", self.path)
+            self.parent.say(f"✓ Saved {os.path.basename(self.path)}; it's used from the next start. "
+                            "Press Save here to keep any name changes.")
         self.win.destroy()
 
 
@@ -1240,6 +1470,7 @@ class ServersDialog:
         self.m = meter
         self.urls: list[str] = list(meter.cfg["servers"])
         self.launchers: list[dict] = [dict(lch) for lch in meter.cfg["launchers"]]
+        self.short_names: dict[str, str] = dict(meter.cfg["short_names"])
         self.labels: dict[str, str] = {}
         self.items: dict[str, object] = {}  # tree item -> its port's url (str) or a launcher (dict)
         self.win = w = new_window(meter, "servers & launchers")
@@ -1347,7 +1578,9 @@ class ServersDialog:
                 else:
                     info, tags = f"own Start row · {kind}", ()
                 star = "★ " if lch is pref else "    "
-                item = t.insert(port, "end", text=f"{star}{lch.get('name') or launcher_name(lch['command'])}",
+                name = lch.get("name") or launcher_name(lch["command"])
+                short = f"   “{self.short_names[name]}”" if self.short_names.get(name) else ""
+                item = t.insert(port, "end", text=f"{star}{name}{short}",
                                 values=(info,), tags=tags)
                 self.items[item] = lch
             if not lchs:
@@ -1465,10 +1698,20 @@ class ServersDialog:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def open_editor(self, lch: dict) -> None:
+        """A Strata launcher edits its launch profile; any other launcher its command line or script."""
+        if strata_profile(lch) and os.path.isfile(strata_profile(lch)):
+            try:
+                StrataDialog(self, lch)
+                return
+            except (OSError, ValueError) as e:
+                self.say(f"✗ Couldn't read {strata_profile(lch)}: {e}. Showing the command instead.")
+        LauncherDialog(self, lch)
+
     def edit(self) -> None:
         lch = self.selected_launcher()
         if lch:
-            LauncherDialog(self, lch)
+            self.open_editor(lch)
         else:
             self.say("Select a launcher (the lines under a port) first.")
 
@@ -1492,10 +1735,23 @@ class ServersDialog:
         url = launcher_url(lch["command"])
         copy = {k: v for k, v in lch.items() if k != "default"}
         copy["name"] = self.unique_name(lch.get("name") or launcher_name(lch["command"]), url)
+        src = strata_profile(lch)
+        if src:  # a Strata launcher: copy its launch profile too, so the copy's settings are its own
+            try:
+                prof = read_profile(src)
+                folder = os.path.join(CONFIG_DIR, "strata")
+                os.makedirs(folder, exist_ok=True)
+                dst = os.path.join(folder, f"{safe_name(copy['name'])}.json")
+                prof["log"] = dst[:-5] + ".engine.log"
+                write_profile(dst, prof)
+            except (OSError, ValueError) as e:
+                self.say(f"✗ Couldn't copy the Strata profile {src}: {e}")
+                return
+            copy["command"] = lch["command"].replace(f'"{src}"', f'"{dst}"')
         self.launchers.insert(self.launchers.index(lch) + 1, copy)
         self.render(select=copy)
         self.say(f"✓ Copied as “{copy['name']}”. Edit it to try different settings; it gets its own Start row.")
-        LauncherDialog(self, copy)
+        self.open_editor(copy)
 
     def make_default(self) -> None:
         lch = self.selected_launcher()
@@ -1535,7 +1791,7 @@ class ServersDialog:
             self.say(f"Removed {port_of(obj)}{extra}. Press Cancel to undo. "
                      f"(A server that's running is still found while it runs.)")
 
-    def put_launcher(self, original: dict | None, lch: dict) -> None:
+    def put_launcher(self, original: dict | None, lch: dict, short: str | None = None) -> None:
         url = launcher_url(lch["command"])
         if lch.get("default"):
             if original is None or launcher_url(original["command"]) != url:
@@ -1545,6 +1801,21 @@ class ServersDialog:
             self.launchers[[i for i, x in enumerate(self.launchers) if x is original][0]] = lch
         else:
             self.launchers.append(lch)
+        if short is not None:
+            # the short name covers the launcher's row and, once it runs, its model's name on the port's row,
+            # unless another launcher of the same model already named it
+            old = self.short_names.get((original or {}).get("name") or lch["name"])
+            if original and original.get("name") != lch["name"]:
+                self.short_names.pop(original.get("name"), None)
+            keys = [lch["name"]]
+            model = model_key(lch)
+            if model and self.short_names.get(model) in (None, old):
+                keys.append(model)
+            for k in keys:
+                if short and short != k:
+                    self.short_names[k] = short
+                else:
+                    self.short_names.pop(k, None)
         if self.alive():
             self.render(select=lch)
             self.say("✓ Launcher saved here. Press Save to apply.")
@@ -1552,6 +1823,7 @@ class ServersDialog:
     def save(self) -> None:
         self.m.cfg["auto_find"] = self.auto_var.get()
         self.m.cfg["launchers"] = self.launchers
+        self.m.cfg["short_names"] = self.short_names
         self.m.set_servers(self.urls)
         self.win.destroy()
 
@@ -1581,6 +1853,7 @@ class Row:
         self._btn_fg = DIM
         self._action = None
         self._armed_until = 0.0
+        self.full_name = ""  # the name before the user's short name, for right-click -> Short name
         self.widgets = [self.dot, self.name, self.speed, self.total, self.pp, self.sep, self.ctx, self.bar, self.btn]
 
     def layout(self, row: int, compact: bool) -> None:
@@ -1620,7 +1893,8 @@ class Row:
 
     def update_extra(self) -> None:
         """An extra launcher for a port whose server isn't running: its name and ▶ Start."""
-        self.name.config(text=f"{self.fixed.get('name') or launcher_name(self.fixed['command'])} {port_of(self.url)}")
+        self.full_name = self.fixed.get('name') or launcher_name(self.fixed['command'])
+        self.name.config(text=f"{self.m.short(self.full_name)} {port_of(self.url)}")
         self.dot.config(fg=DIM)
         self.speed.config(text="stopped", fg=DIM)
         for w in (self.total, self.pp, self.ctx):
@@ -1630,7 +1904,8 @@ class Row:
 
     def update(self, s: dict, launcher: dict | None, state: str, started_at: float | None, failed: str = "") -> None:
         name = s["name"] or (launcher or {}).get("name") or "llama-server"
-        self.name.config(text=f"{name} {port_of(self.url)}")
+        self.full_name = name
+        self.name.config(text=f"{self.m.short(name)} {port_of(self.url)}")
         self.bar.delete("all")
 
         strata = s["kind"] == "strata"
@@ -1830,10 +2105,20 @@ class Meter:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def short(self, name: str) -> str:
+        """The user's short name for a model or launcher, if they set one."""
+        return self.cfg["short_names"].get(name) or name
+
     def display_name(self, url: str) -> str:
         p = self.pollers.get(url)
         lch = self.launchers.for_url(url)
-        return (p.name if p else "") or (lch.get("name") if lch else "") or port_of(url)
+        return self.short((p.name if p else "") or (lch.get("name") if lch else "") or port_of(url))
+
+    def row_at(self, widget) -> "Row | None":
+        for row in list(self.row_widgets.values()) + list(self.extra_rows.values()):
+            if widget in row.widgets:
+                return row
+        return None
 
     def server_actions(self) -> list[tuple[str, callable, bool]]:
         """Start/stop entries for the tray menu."""
@@ -1910,10 +2195,13 @@ class Meter:
             if key in shown:
                 continue
             shown.add(key)
-            m.add_command(label=f"Start {lch.get('name')} ({port_of(url)})",
+            m.add_command(label=f"Start {self.short(lch.get('name'))} ({port_of(url)})",
                           command=lambda lc=lch: self.launchers.start(lc))
         if m.index("end") is not None:
             m.add_separator()
+        row = self.row_at(e.widget)
+        if row and row.full_name:
+            m.add_command(label=f"Short name for {row.full_name}…", command=lambda n=row.full_name: ShortNameDialog(self, n))
         m.add_command(label="Servers & launchers…", command=self.open_servers)
         m.add_command(label="Find servers now", command=lambda: self.auto_find(report=True))
         m.add_separator()
@@ -1938,7 +2226,13 @@ class Meter:
         m.add_separator()
         m.add_command(label=f"{APP_NAME} {VERSION}", state="disabled")
         m.add_command(label="Quit", command=self.quit)
-        m.tk_popup(e.x_root, e.y_root)
+        # Windows only gives a popup menu its clicks right away when the app owning it is in front: the bar usually isn't
+        # (the user is working in another window), so the first click went to bringing it forward
+        self.root.focus_force()
+        try:
+            m.tk_popup(e.x_root, e.y_root)
+        finally:
+            m.grab_release()
 
     def toggle_compact(self, flip: bool = False) -> None:
         if flip:
