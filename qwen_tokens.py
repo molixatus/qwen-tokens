@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.8.1"
+VERSION = "1.8.2"
 POLL_S = 0.5
 NAME_RETRY_S = 10
 FIND_EVERY_S = 30  # background auto-find interval
@@ -1810,7 +1810,7 @@ class ServersDialog:
             self.say("Select a launcher to copy first.")
             return
         url = launcher_url(lch["command"])
-        copy = {k: v for k, v in lch.items() if k != "default"}
+        copy = {k: v for k, v in lch.items() if k not in ("default", "short")}  # its own name on the bar
         copy["name"] = self.unique_name(lch.get("name") or launcher_name(lch["command"]), url)
         src = strata_profile(lch)
         if src:  # a Strata launcher: copy its launch profile too, so the copy's settings are its own
