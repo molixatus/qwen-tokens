@@ -72,7 +72,23 @@ On a Strata row the button is **■ Unload** / **▶ Load**: Unload asks Strata 
 A launcher is the `llama-server` command line that starts a server. Set them up in right-click → **Servers & launchers…**:
 
 - **Copy from running server** (easiest): start your server the way you normally do, select it under Servers, and press this. It copies the exact command line of the running process into a new launcher.
-- **Add…** / **Edit…** take a name, the command line, and an optional working folder. The window shows which URL and model the command will serve (from `--port`, `--host` and `--alias`).
+- **Add…** / **Edit…** take a name, the command line, and an optional working folder. The command is shown the way PowerShell lays it out, one flag per line. The window shows which URL and model the command will serve (from `--port`, `--host` and `--alias`).
+- **PowerShell scripts** work too. If the text uses `$variables`, the launcher is saved as a script and run with PowerShell, so it can set paths in variables, work out values such as the CPU core count, and start the server with `&`:
+
+  ```powershell
+  $LlamaServer = "C:\llama.cpp\llama-server.exe"
+  $ModelPath   = "C:\models\model.gguf"
+  $PhysCores = (Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfCores -Sum).Sum
+  if (-not $PhysCores -or $PhysCores -lt 1) { $PhysCores = 8 }
+
+  & $LlamaServer `
+    -m $ModelPath `
+    --port 8082 `
+    --threads $PhysCores
+  ```
+
+  Saving checks the script with PowerShell's own syntax check, and checks that the program and model files exist. Simple assignments like `$ModelPath = "..."` are filled in so the window can show the port and model. Stop shuts down the server and the script together.
+- When several launchers use the same port, the row's **▶ Start** uses the first one, which is Strata if there's a Strata launcher. Right-click the bar to start any of the others.
 - The server's output goes to `%APPDATA%\QwenTokens\logs\<name>.log`.
 - A launcher's server always has a row, so it can be started when it isn't running.
 

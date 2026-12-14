@@ -34,7 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.4.2"
+VERSION = "1.5.0"
 POLL_S = 0.5
 NAME_RETRY_S = 10
 FIND_EVERY_S = 30  # background auto-find interval
@@ -329,8 +329,51 @@ def health_ok(url: str) -> bool:
 
 # --------------------------------------------------------------------------- launchers
 
+PS_VAR = re.compile(r"(?<![\w`])\$(\w+)")
+PS_ASSIGN = re.compile(r"""^\s*\$(\w+)\s*=\s*(?:"([^"$`]*)"|'([^']*)'|([^\s;#()$"']+))\s*(?:;|#.*)?$""")
+
+
+def is_script(text: str) -> bool:
+    """A launcher written as a PowerShell script (it uses $variables) rather than one command line."""
+    return bool(PS_VAR.search(text or ""))
+
+
+def expand_ps(text: str) -> str:
+    """A script's text with its simple variables ($Path = "C:\\x") filled in, to read its port, files and program.
+    Variables set by code (like a CPU count) stay as they are."""
+    if not is_script(text):
+        return text
+    values = {}
+    for line in text.splitlines():
+        m = PS_ASSIGN.match(line)
+        if m:
+            value = next(v for v in m.groups()[1:] if v is not None)
+            values[m.group(1).lower()] = f'"{value}"' if " " in value or "\\" in value else value
+    return PS_VAR.sub(lambda m: values.get(m.group(1).lower(), m.group(0)), text)
+
+
+def script_program(text: str) -> str:
+    """The program a launcher script runs with & (after filling in variables), or ""."""
+    m = re.search(r'(?:^|[\s;}])&\s*("[^"]+"|\S+)', expand_ps(text))
+    return m.group(1).strip('"') if m else ""
+
+
+def ps_syntax_errors(text: str) -> list[str]:
+    """PowerShell's own syntax check of a script (without running it): its error messages."""
+    check = ("$e = $null; [void][System.Management.Automation.Language.Parser]::ParseInput("
+             "[Console]::In.ReadToEnd(), [ref]$null, [ref]$e); "
+             "$e | ForEach-Object { 'line ' + $_.Extent.StartLineNumber + ': ' + $_.Message }")
+    try:
+        out = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", check], input=text,
+                             capture_output=True, text=True, timeout=20, creationflags=NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return []  # no PowerShell to ask: let it run and show its own error
+    return [ln for ln in out.stdout.splitlines() if ln.strip()]
+
+
 def launcher_url(command: str) -> str:
     """The URL a llama-server command line will listen on (--host/--port, defaults 127.0.0.1:8080)."""
+    command = expand_ps(command)
     port = re.search(r"(?:--port|-port)[\s=]+(\d+)", command)
     host = re.search(r"--host[\s=]+\"?([^\s\"]+)", command)
     h = host.group(1) if host else "127.0.0.1"
@@ -340,6 +383,7 @@ def launcher_url(command: str) -> str:
 
 
 def launcher_name(command: str) -> str:
+    command = expand_ps(command)
     alias = re.search(r"(?:--alias|-a)[\s=]+\"?([^\s\"]+)", command)
     model = re.search(r"(?:-m|--model)[\s=]+(\"[^\"]+\.gguf\"|\S+\.gguf)", command, re.I)
     return short_model(alias.group(1) if alias else model.group(1) if model else "") or "llama-server"
@@ -347,6 +391,7 @@ def launcher_name(command: str) -> str:
 
 def missing_files(command: str, cwd: str | None) -> list[str]:
     """Model files (-m/--model, --mmproj, -md/--model-draft) in a llama-server command line that don't exist."""
+    command = expand_ps(command)
     out = []
     for m in re.finditer(r"(?:^|\s)(?:-m|--model|--mmproj|-md|--model-draft|--config)[\s=]+(\"[^\"]+\"|\S+)", command):
         path = m.group(1).strip('"')
@@ -507,8 +552,16 @@ class Launchers:
             try:
                 os.makedirs(LOG_DIR, exist_ok=True)
                 logf = open(log, "w", encoding="utf-8", errors="replace")
+                run = lch["command"]
+                if is_script(run):  # a PowerShell script: save it and let PowerShell run it
+                    path = os.path.join(CONFIG_DIR, "scripts", f"{safe_name(name)}.ps1")
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    with open(path, "w", encoding="utf-8-sig") as f:  # the BOM lets Windows PowerShell read UTF-8
+                        f.write(run)
+                    run = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                           "-File", path]
                 proc = subprocess.Popen(
-                    lch["command"], cwd=lch.get("cwd") or None, stdin=subprocess.DEVNULL, stdout=logf,
+                    run, cwd=lch.get("cwd") or None, stdin=subprocess.DEVNULL, stdout=logf,
                     stderr=subprocess.STDOUT,
                     creationflags=NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
                 )
@@ -1029,7 +1082,7 @@ class LauncherDialog:
         self.name = tk.StringVar(value=lch.get("name", ""))
         styled_entry(w, self.name).grid(row=1, column=0, columnspan=2, sticky="we", ipady=4, pady=(2, 8))
 
-        tk.Label(w, text="Command line (the command that starts the server; PowerShell layout is fine)", bg=BG, fg=DIM,
+        tk.Label(w, text="Command line or PowerShell script that starts the server", bg=BG, fg=DIM,
                  font=FONT_SMALL).grid(row=2, column=0, columnspan=2, sticky="w")
         box = tk.Frame(w, bg=BG)
         box.grid(row=3, column=0, columnspan=2, sticky="we", pady=(2, 8))
@@ -1045,7 +1098,8 @@ class LauncherDialog:
         box.columnconfigure(0, weight=1)
         for tag, color in CMD_COLORS.items():
             self.cmd.tag_configure(tag, foreground=color)
-        self.cmd.insert("1.0", format_command(lch.get("command", "")))
+        text = lch.get("command", "")
+        self.cmd.insert("1.0", text if is_script(text) else format_command(text))
         self.cmd.bind("<<Paste>>", lambda _e: self.win.after(1, self.tidy))
         tidy = tk.Label(w, text="Tidy layout", bg=BG, fg=DIM, font=FONT_SMALL, cursor="hand2")
         tidy.grid(row=2, column=1, sticky="e")
@@ -1069,10 +1123,14 @@ class LauncherDialog:
         show_window(w, self.cmd)
 
     def command(self) -> str:
-        return parse_command(self.cmd.get("1.0", "end"))
+        text = self.cmd.get("1.0", "end-1c")
+        return text.strip("\n") if is_script(text) else parse_command(text)
 
     def tidy(self) -> None:
-        """Lay a pasted or edited command out one flag per line again."""
+        """Lay a pasted or edited command out one flag per line again (a script stays as written)."""
+        if is_script(self.cmd.get("1.0", "end-1c")):
+            self.describe()
+            return
         c = self.command()
         if c:
             self.cmd.delete("1.0", "end")
@@ -1106,17 +1164,22 @@ class LauncherDialog:
         self.highlight()
         c = self.command()
         if c:
-            self.info.config(text=f"Will serve {launcher_url(c)} · model {launcher_name(c)}", fg=DIM)
+            kind = "PowerShell script · " if is_script(c) else ""
+            self.info.config(text=f"{kind}Will serve {launcher_url(c)} · model {launcher_name(c)}", fg=DIM)
 
     def problem(self, c: str) -> str:
         """Why a command can't run as a launcher, or ""."""
         if not c:
             return "Enter the command line."
-        names = sorted(set(re.findall(r"(?:^|[\s=(])(\$\w+)", c)))
-        if names:
-            return (f"This uses PowerShell variables ({', '.join(names[:3])}). A launcher runs one command, not a "
-                    "script: put the actual paths and numbers in their place.")
-        program = split_command(c)[0].strip('"')
+        if is_script(c):
+            errors = ps_syntax_errors(c)
+            if errors:
+                return "PowerShell can't run this script: " + "; ".join(errors[:2])
+            program = script_program(c)
+            if not program:
+                return "The script doesn't start a server: run it with & (for example & $LlamaServer ...)."
+        else:
+            program = split_command(c)[0].strip('"')
         if os.path.isabs(program) and not os.path.isfile(program):
             return f"Program not found: {program}"
         missing = missing_files(c, self.cwd.get().strip() or None)
@@ -1647,12 +1710,20 @@ class Meter:
         for label, fn, enabled in self.server_actions():
             m.add_command(label=label, command=fn, state="normal" if enabled else "disabled")
         shown = set()
-        for lch in self.cfg["launchers"]:  # launchers whose server row isn't showing a start entry
+        for lch in self.cfg["launchers"]:
             url = launcher_url(lch["command"])
-            if url not in self._order and url not in shown:
-                shown.add(url)
-                lch = self.launchers.for_url(url) or lch
-                m.add_command(label=f"Start {lch.get('name')}", command=lambda lc=lch: self.launchers.start(lc))
+            p = self.pollers.get(url)
+            if (p and p.snapshot()["up"]) or self.launchers.busy(url):
+                continue
+            preferred = self.launchers.for_url(url) or lch
+            if url in self._order and lch.get("name") == preferred.get("name"):
+                continue  # its row's ▶ Start runs this one
+            key = (url, lch.get("name"))
+            if key in shown:
+                continue
+            shown.add(key)
+            m.add_command(label=f"Start {lch.get('name')} ({port_of(url)})",
+                          command=lambda lc=lch: self.launchers.start(lc))
         if m.index("end") is not None:
             m.add_separator()
         m.add_command(label="Servers & launchers…", command=self.open_servers)
