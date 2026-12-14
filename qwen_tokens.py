@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.7.2"
+VERSION = "1.8.0"
 POLL_S = 0.5
 NAME_RETRY_S = 10
 FIND_EVERY_S = 30  # background auto-find interval
@@ -80,7 +80,7 @@ DEFAULTS = {
     "topmost": True,
     "visible": True,
     "total_resets": "chat",  # "chat": when a new chat starts; "request": every request; "manual": only on demand
-    "short_names": {},  # full model or launcher name -> the shorter name shown on the bar
+    "short_names": {},  # model name -> shorter name, for servers no launcher started (launchers keep "short")
 }
 
 
@@ -104,6 +104,9 @@ def load_config() -> dict:
     cfg["short_names"] = {str(k): str(v) for k, v in names.items() if v} if isinstance(names, dict) else {}
     if cfg.get("find_strata", True):
         cfg["launchers"] = with_strata(cfg["launchers"])
+    for lch in cfg["launchers"]:  # 1.7: short names were kept by name, so launchers of one model shared them
+        if lch.get("name") in cfg["short_names"]:
+            lch["short"] = lch.get("short") or cfg["short_names"].pop(lch["name"])
     return cfg
 
 
@@ -181,6 +184,11 @@ def run_quiet(args: list[str], timeout: float = 10) -> str:
 
 def fmt_k(n: float) -> str:
     return f"{n / 1000:.1f}K" if n >= 1000 else f"{int(n)}"
+
+
+def fmt_ctx(n: int) -> str:
+    """A context size the way models and Strata name it: 131072 is 128K."""
+    return f"{n // 1024}K" if n >= 8192 and n % 1024 == 0 else fmt_k(n)
 
 
 def normalize_url(url: str) -> str:
@@ -535,8 +543,17 @@ def write_profile(path: str, prof: dict) -> None:
     os.replace(tmp, path)
 
 
+_MODEL_KEYS: dict[str, str] = {}
+
+
 def model_key(lch: dict) -> str:
-    """The model name a launcher's server reports once it runs (what its row shows then)."""
+    """The model name a launcher's server reports once it runs."""
+    if lch["command"] not in _MODEL_KEYS:
+        _MODEL_KEYS[lch["command"]] = _model_key(lch)
+    return _MODEL_KEYS[lch["command"]]
+
+
+def _model_key(lch: dict) -> str:
     path = strata_profile(lch)
     if path:
         try:
@@ -720,6 +737,34 @@ class Launchers:
             if proc and proc.poll() is None:
                 killed = kill_tree(proc.pid) or killed
             self.done(url, f"{name} stopped; its RAM and VRAM are free." if killed else f"{name} wasn't running.")
+
+        threading.Thread(target=work, daemon=True).start()
+        self.m.tray.refresh()
+
+    def restart(self, url: str, lch: dict) -> None:
+        """Ends the server on a port and starts it again from a launcher, e.g. to apply changed settings."""
+        if self.state.get(url):
+            return
+        self.state[url] = "restarting"
+        self.started_at[url] = time.monotonic()
+        log.info("restarting %s on %s", lch.get("name"), port_of(url))
+
+        def work():
+            pid = pid_for(url)
+            if pid:
+                kill_tree(pid)
+            proc = self.procs.pop(url, None)
+            if proc and proc.poll() is None:
+                kill_tree(proc.pid)
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and pid_for(url):  # wait for the port to be free
+                time.sleep(0.5)
+
+            def again():
+                self.state.pop(url, None)
+                self.start(lch)
+
+            self.m.commands.put(again)
 
         threading.Thread(target=work, daemon=True).start()
         self.m.tray.refresh()
@@ -1176,7 +1221,7 @@ CMD_COLORS = {"program": "#7aa2f7", "flag": "#e27ae0", "string": "#9ece6a", "var
               "tick": "#6b7280"}
 
 
-def name_fields(w, parent: "ServersDialog", name: str) -> tuple[tk.StringVar, tk.StringVar]:
+def name_fields(w, lch: dict) -> tuple[tk.StringVar, tk.StringVar]:
     """The Name and Short name boxes at the top of a launcher window (grid rows 0-1)."""
     f = tk.Frame(w, bg=BG)
     f.grid(row=0, column=0, columnspan=2, sticky="we", pady=(0, 8))
@@ -1184,7 +1229,7 @@ def name_fields(w, parent: "ServersDialog", name: str) -> tuple[tk.StringVar, tk
     tk.Label(f, text="Name", bg=BG, fg=DIM, font=FONT_SMALL).grid(row=0, column=0, sticky="w")
     tk.Label(f, text="Short name on the bar (optional)", bg=BG, fg=DIM, font=FONT_SMALL).grid(
         row=0, column=1, sticky="w", padx=(10, 0))
-    full, short = tk.StringVar(value=name), tk.StringVar(value=parent.short_names.get(name, ""))
+    full, short = tk.StringVar(value=lch.get("name", "")), tk.StringVar(value=lch.get("short", ""))
     styled_entry(f, full).grid(row=1, column=0, sticky="we", ipady=4, pady=(2, 0))
     e = styled_entry(f, short)
     e.config(width=22)
@@ -1195,13 +1240,14 @@ def name_fields(w, parent: "ServersDialog", name: str) -> tuple[tk.StringVar, tk
 class ShortNameDialog:
     """Right-click -> Short name: a shorter name for a model or launcher on the bar, the menus and the tray."""
 
-    def __init__(self, meter: "Meter", full: str):
-        self.m, self.full = meter, full
+    def __init__(self, meter: "Meter", full: str, url: str = "", launcher: dict | None = None):
+        self.m, self.full, self.url = meter, full, url
+        self.launcher = launcher
         self.win = w = new_window(meter, "short name")
         tk.Label(w, text=f"Short name for {full}", bg=BG, fg=FG, font=FONT_DIM).grid(row=0, column=0, sticky="w")
         tk.Label(w, text="Shown on the bar, in the menus and in the tray. Leave it empty to show the full name.",
                  bg=BG, fg=DIM, font=FONT_SMALL).grid(row=1, column=0, sticky="w")
-        self.var = tk.StringVar(value=meter.cfg["short_names"].get(full, ""))
+        self.var = tk.StringVar(value=(launcher or {}).get("short") or ("" if launcher else meter.cfg["short_names"].get(full, "")))
         e = styled_entry(w, self.var)
         e.grid(row=2, column=0, sticky="we", ipady=4, pady=(8, 12))
         e.bind("<Return>", lambda _e: self.save())
@@ -1214,12 +1260,19 @@ class ShortNameDialog:
         e.select_range(0, "end")
 
     def save(self) -> None:
-        names = self.m.cfg["short_names"]
         value = self.var.get().strip()
-        if value and value != self.full:
-            names[self.full] = value
+        value = "" if value == self.full else value
+        if self.launcher:  # the launcher's own short name: other launchers of the same model keep theirs
+            for lch in self.m.cfg["launchers"]:
+                if lch.get("name") == self.launcher.get("name") and launcher_url(lch["command"]) == self.url:
+                    if value:
+                        lch["short"] = value
+                    else:
+                        lch.pop("short", None)
+        elif value:
+            self.m.cfg["short_names"][self.full] = value
         else:
-            names.pop(self.full, None)
+            self.m.cfg["short_names"].pop(self.full, None)
         self.m.save()
         self.m.tray.refresh()
         self.win.destroy()
@@ -1235,7 +1288,7 @@ class LauncherDialog:
         self.win = w = new_window(parent.m, f"launcher for {port_of(self.port)}" if self.port else "launcher")
         lch = launcher or {"name": "", "command": "", "cwd": ""}
 
-        self.name, self.short = name_fields(w, parent, lch.get("name", ""))
+        self.name, self.short = name_fields(w, lch)
 
         tk.Label(w, text="Command line or PowerShell script that starts the server", bg=BG, fg=DIM,
                  font=FONT_SMALL).grid(row=2, column=0, columnspan=2, sticky="w")
@@ -1370,7 +1423,7 @@ class StrataDialog:
         self.path = strata_profile(launcher)
         self.prof = read_profile(self.path)
         self.win = w = new_window(parent.m, f"Strata profile {os.path.basename(self.path)}")
-        self.name, self.short = name_fields(w, parent, launcher.get("name", ""))
+        self.name, self.short = name_fields(w, launcher)
 
         head = tk.Frame(w, bg=BG)
         head.grid(row=2, column=0, columnspan=2, sticky="we")
@@ -1471,11 +1524,11 @@ class StrataDialog:
             return
         command = re.sub(r"--port\s+\d+", f"--port {port}", self.original["command"])
         lch = {**self.original, "name": self.name.get().strip() or self.original.get("name"), "command": command}
-        self.parent.put_launcher(self.original, lch, self.short.get().strip())
         if changed:
             log.info("saved Strata profile %s", self.path)
-            self.parent.say(f"✓ Saved {os.path.basename(self.path)}; it's used from the next start. "
-                            "Press Save here to keep any name changes.")
+        note = (f"✓ Saved {os.path.basename(self.path)}; Strata uses it from the next start." if changed
+                else "✓ Launcher saved here. Press Save to apply.")
+        self.parent.put_launcher(self.original, lch, self.short.get().strip(), note=note)
         self.win.destroy()
 
 
@@ -1486,30 +1539,35 @@ class ServersDialog:
         self.m = meter
         self.urls: list[str] = list(meter.cfg["servers"])
         self.launchers: list[dict] = [dict(lch) for lch in meter.cfg["launchers"]]
-        self.short_names: dict[str, str] = dict(meter.cfg["short_names"])
         self.labels: dict[str, str] = {}
         self.items: dict[str, object] = {}  # tree item -> its port's url (str) or a launcher (dict)
+        self.restart_for: tuple[str, dict] | None = None  # (url, launcher) the Restart button would restart
         self.win = w = new_window(meter, "servers & launchers")
+        w.columnconfigure(0, weight=1)
 
         tk.Label(w, text="Servers and launchers", bg=BG, fg=FG, font=FONT).grid(row=0, column=0, sticky="w")
-        tk.Label(w, text="Each port with the launchers that start it. ▶ Start on the bar runs the one marked ★; "
-                         "a port's other launchers get their own Start rows. Keep several to try different settings.",
-                 bg=BG, fg=DIM, font=FONT_SMALL, wraplength=640, justify="left").grid(row=1, column=0, sticky="w")
+        tk.Label(w, text="Each port, with the launchers that start it. ★ marks the one ▶ Start runs; "
+                         "the others get their own Start rows on the bar.",
+                 bg=BG, fg=DIM, font=FONT_SMALL, justify="left").grid(row=1, column=0, sticky="w")
 
         style = ttk.Style(w)
         style.theme_use("clam")
         style.configure("QT.Treeview", background=BAR_BG, fieldbackground=BAR_BG, foreground=FG, borderwidth=0,
-                        rowheight=24, font=FONT_DIM)
+                        rowheight=26, font=FONT_DIM)
         style.map("QT.Treeview", background=[("selected", SEP)], foreground=[("selected", FG)])
         style.layout("QT.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+        style.configure("QT.Treeview.Heading", background=BG, foreground=DIM, borderwidth=0, relief="flat",
+                        font=FONT_SMALL, padding=(6, 4))
+        style.map("QT.Treeview.Heading", background=[("active", BG)])
         box = tk.Frame(w, bg=SEP, padx=1, pady=1)
-        box.grid(row=2, column=0, sticky="we", pady=(8, 6))
-        self.tree = t = ttk.Treeview(box, style="QT.Treeview", columns=("info",), show="tree", height=11,
-                                     selectmode="browse")
-        t.column("#0", width=380, stretch=False)
-        t.column("info", width=280, stretch=True)
+        box.grid(row=2, column=0, sticky="we", pady=(10, 8))
+        self.tree = t = ttk.Treeview(box, style="QT.Treeview", columns=("short", "type", "status"),
+                                     show="tree headings", height=10, selectmode="browse")
+        for col, title, width in (("#0", "Port / launcher", 330), ("short", "Short name", 140),
+                                  ("type", "Type", 80), ("status", "", 190)):
+            t.heading(col, text=title, anchor="w")
+            t.column(col, width=width, minwidth=60, stretch=col == "status", anchor="w")
         t.tag_configure("port", font=FONT)
-        t.tag_configure("default", foreground=GREEN)
         t.tag_configure("dim", foreground=DIM)
         t.tag_configure("bad", foreground=RED)
         ys = tk.Scrollbar(box, orient="vertical", command=t.yview)
@@ -1522,27 +1580,31 @@ class ServersDialog:
         r = tk.Frame(w, bg=BG)
         r.grid(row=3, column=0, sticky="we")
         styled_button(r, "Add launcher…", self.add_launcher, primary=True).pack(side="left")
-        styled_button(r, "Copy from running server", self.copy_running).pack(side="left", padx=(6, 0))
-        styled_button(r, "Edit…", self.edit).pack(side="left", padx=(6, 0))
-        styled_button(r, "Duplicate", self.duplicate).pack(side="left", padx=(6, 0))
-        styled_button(r, "★ Use for Start", self.make_default).pack(side="left", padx=(6, 0))
-        styled_button(r, "Remove", self.remove).pack(side="left", padx=(6, 0))
+        for text, cmd in (("Edit…", self.edit), ("Duplicate", self.duplicate), ("★ Use for Start", self.make_default),
+                          ("Copy from running server", self.copy_running)):
+            styled_button(r, text, cmd).pack(side="left", padx=(6, 0))
+        styled_button(r, "Remove", self.remove).pack(side="right")
 
+        tk.Frame(w, bg=SEP, height=1).grid(row=4, column=0, sticky="we", pady=(14, 10))
         r2 = tk.Frame(w, bg=BG)
-        r2.grid(row=4, column=0, sticky="we", pady=(8, 0))
-        styled_button(r2, "Auto-find", self.auto_find).pack(side="left")
-        styled_button(r2, "Test", self.test).pack(side="left", padx=(6, 0))
+        r2.grid(row=5, column=0, sticky="we")
+        tk.Label(r2, text="Server URL", bg=BG, fg=DIM, font=FONT_SMALL).pack(side="left")
         self.var = tk.StringVar()
         e = styled_entry(r2, self.var)
-        e.pack(side="left", padx=(16, 0), fill="x", expand=True, ipady=3)
+        e.pack(side="left", padx=(8, 0), fill="x", expand=True, ipady=3)
         e.bind("<Return>", lambda _e: self.add_server())
-        styled_button(r2, "Add server URL", self.add_server).pack(side="left", padx=(6, 0))
+        styled_button(r2, "Add", self.add_server).pack(side="left", padx=(6, 0))
+        styled_button(r2, "Test", self.test).pack(side="left", padx=(6, 0))
+        styled_button(r2, "Auto-find", self.auto_find).pack(side="left", padx=(6, 0))
 
-        self.status = tk.Label(w, text="", bg=BG, fg=DIM, font=FONT_SMALL, anchor="w", justify="left", wraplength=640)
-        self.status.grid(row=5, column=0, sticky="we", pady=(12, 10))
+        sf = tk.Frame(w, bg=BG)
+        sf.grid(row=6, column=0, sticky="we", pady=(12, 10))
+        self.status = tk.Label(sf, text="", bg=BG, fg=DIM, font=FONT_SMALL, anchor="w", justify="left", wraplength=620)
+        self.status.pack(side="left", fill="x", expand=True)
+        self.restart_btn = styled_button(sf, "Restart now", self.restart_now, primary=True)
 
         bottom = tk.Frame(w, bg=BG)
-        bottom.grid(row=6, column=0, sticky="we")
+        bottom.grid(row=7, column=0, sticky="we")
         self.auto_var = tk.BooleanVar(value=bool(meter.cfg["auto_find"]))
         tk.Checkbutton(
             bottom, text="Find running servers automatically", variable=self.auto_var, bg=BG, fg=DIM,
@@ -1555,7 +1617,7 @@ class ServersDialog:
         for p in meter.pollers.values():
             s = p.snapshot()
             if s["up"]:
-                self.labels[s["url"]] = f"running · {s['name'] or 'llama-server'} · ctx {fmt_k(s['ctx'])}"
+                self.labels[s["url"]] = f"running · ctx {fmt_ctx(s['ctx'])}"
         self.render()
         show_window(w)
 
@@ -1577,31 +1639,28 @@ class ServersDialog:
         self.items.clear()
         for url in self.ports():
             lchs = [lch for lch in self.launchers if launcher_url(lch["command"]) == url]
-            how = "" if url in self.urls else "" if lchs else "  · found running"
-            port = t.insert("", "end", text=f"{port_of(url)}   {url.split('://')[-1]}",
-                            values=(self.labels.get(url, "offline") + how,), open=True, tags=("port",))
+            status = self.labels.get(url, "offline") + ("" if url in self.urls or lchs else " · found")
+            port = t.insert("", "end", text=f"{port_of(url)}    {url.split('://')[-1].rsplit(':', 1)[0]}",
+                            values=("", "", status), open=True, tags=("port",))
             self.items[port] = url
             pref = preferred_launcher(self.launchers, url)
             for lch in lchs:
-                kind = "Strata" if is_strata_launcher(lch) else "PowerShell script" if is_script(lch["command"]) \
-                    else "command line"
+                kind = "Strata" if is_strata_launcher(lch) else "Script" if is_script(lch["command"]) else "Command"
+                tags = ()
                 if not can_run(lch):
                     missing = missing_files(current_strata_paths(lch)["command"], lch.get("cwd"))
-                    info, tags = (f"file not found: {os.path.basename(missing[0])}" if missing
-                                  else "Strata not found"), ("bad",)
+                    info, tags = (f"missing {os.path.basename(missing[0])}" if missing else "Strata not found"), ("bad",)
                 elif lch is pref:
-                    info, tags = f"▶ Start runs this · {kind}", ("default",)
+                    info = "▶ Start runs this"
                 else:
-                    info, tags = f"own Start row · {kind}", ()
-                star = "★ " if lch is pref else "    "
+                    info, tags = "own Start row", ("dim",)
                 name = lch.get("name") or launcher_name(lch["command"])
-                short = f"   “{self.short_names[name]}”" if self.short_names.get(name) else ""
-                item = t.insert(port, "end", text=f"{star}{name}{short}",
-                                values=(info,), tags=tags)
+                item = t.insert(port, "end", text=f"{'★' if lch is pref else '  '}  {name}",
+                                values=(lch.get("short") or "", kind, info), tags=tags)
                 self.items[item] = lch
             if not lchs:
-                item = t.insert(port, "end", text="    no launcher yet", values=("Add launcher… or Copy from running server",),
-                                tags=("dim",))
+                item = t.insert(port, "end", text="     no launcher yet",
+                                values=("", "", "Add launcher… or Copy from running server"), tags=("dim",))
                 self.items[item] = url
         if not self.items:
             self.say("Nothing yet: start your server once and press Auto-find, or Add launcher… with its command.")
@@ -1613,6 +1672,8 @@ class ServersDialog:
 
     def say(self, text: str) -> None:
         if self.alive():
+            self.restart_btn.pack_forget()
+            self.restart_for = None
             color = GREEN if text.startswith("✓") else RED if text.startswith("✗") else DIM
             self.status.config(text=text, fg=color)
 
@@ -1674,7 +1735,7 @@ class ServersDialog:
                     self.say("✗ No server is running. Is it started (llama-server needs /slots enabled)?")
                     return
                 for r in found:
-                    self.labels[r["url"]] = f"running · {r['name'] or 'llama-server'} · ctx {fmt_k(r['ctx'])}"
+                    self.labels[r["url"]] = f"running · ctx {fmt_ctx(r['ctx'])}"
                 self.render()
                 names = ", ".join(f"{port_of(r['url'])} {r['name']}".strip() for r in found)
                 self.say(f"✓ Found {len(found)}: {names}")
@@ -1807,7 +1868,7 @@ class ServersDialog:
             self.say(f"Removed {port_of(obj)}{extra}. Press Cancel to undo. "
                      f"(A server that's running is still found while it runs.)")
 
-    def put_launcher(self, original: dict | None, lch: dict, short: str | None = None) -> None:
+    def put_launcher(self, original: dict | None, lch: dict, short: str | None = None, note: str = "") -> None:
         url = launcher_url(lch["command"])
         if lch.get("default"):
             if original is None or launcher_url(original["command"]) != url:
@@ -1818,28 +1879,36 @@ class ServersDialog:
         else:
             self.launchers.append(lch)
         if short is not None:
-            # the short name covers the launcher's row and, once it runs, its model's name on the port's row,
-            # unless another launcher of the same model already named it
-            old = self.short_names.get((original or {}).get("name") or lch["name"])
-            if original and original.get("name") != lch["name"]:
-                self.short_names.pop(original.get("name"), None)
-            keys = [lch["name"]]
-            model = model_key(lch)
-            if model and self.short_names.get(model) in (None, old):
-                keys.append(model)
-            for k in keys:
-                if short and short != k:
-                    self.short_names[k] = short
-                else:
-                    self.short_names.pop(k, None)
-        if self.alive():
-            self.render(select=lch)
-            self.say("✓ Launcher saved here. Press Save to apply.")
+            if short and short != lch["name"]:
+                lch["short"] = short
+            else:
+                lch.pop("short", None)
+        if not self.alive():
+            return
+        self.render(select=lch)
+        message = note or "✓ Launcher saved here. Press Save to apply."
+        # the edited launcher's server is running: its new settings apply only once it starts again
+        old_url = launcher_url(original["command"]) if original else url
+        p = self.m.pollers.get(old_url)
+        snap = p.snapshot() if p else None
+        run = self.m.running_launcher(old_url, snap) if snap and snap["up"] and is_local(old_url) and original else None
+        if run and run.get("name") == original.get("name"):
+            self.say(f"{message} The server on {port_of(old_url)} is still running "
+                     "the old settings until it restarts.")
+            self.restart_for = (old_url, lch)
+            self.restart_btn.pack(side="right", padx=(8, 0))
+        else:
+            self.say(message)
+
+    def restart_now(self) -> None:
+        if self.restart_for:
+            url, lch = self.restart_for
+            self.m.launchers.restart(url, current_strata_paths(lch))
+            self.say(f"Restarting the server on {port_of(url)} with the new settings…")
 
     def save(self) -> None:
         self.m.cfg["auto_find"] = self.auto_var.get()
         self.m.cfg["launchers"] = self.launchers
-        self.m.cfg["short_names"] = self.short_names
         self.m.set_servers(self.urls)
         self.win.destroy()
 
@@ -1870,6 +1939,7 @@ class Row:
         self._action = None
         self._armed_until = 0.0
         self.full_name = ""  # the name before the user's short name, for right-click -> Short name
+        self.target: dict | None = None  # the launcher this row shows (whose short name right-click sets), if known
         self.widgets = [self.dot, self.name, self.speed, self.total, self.pp, self.sep, self.ctx, self.bar, self.btn]
 
     def layout(self, row: int, compact: bool) -> None:
@@ -1909,8 +1979,9 @@ class Row:
 
     def update_extra(self) -> None:
         """An extra launcher for a port whose server isn't running: its name and ▶ Start."""
+        self.target = self.fixed
         self.full_name = self.fixed.get('name') or launcher_name(self.fixed['command'])
-        self.name.config(text=f"{self.m.short(self.full_name)} {port_of(self.url)}")
+        self.name.config(text=f"{self.m.launcher_label(self.fixed)} {port_of(self.url)}")
         self.dot.config(fg=DIM)
         self.speed.config(text="stopped", fg=DIM)
         for w in (self.total, self.pp, self.ctx):
@@ -1919,9 +1990,14 @@ class Row:
         self.set_button("start", "▶ Start", GREEN)
 
     def update(self, s: dict, launcher: dict | None, state: str, started_at: float | None, failed: str = "") -> None:
-        name = s["name"] or (launcher or {}).get("name") or "llama-server"
-        self.full_name = name
-        self.name.config(text=f"{self.m.short(name)} {port_of(self.url)}")
+        run = self.m.running_launcher(self.url, s) if s["up"] else launcher
+        self.target = run
+        if run:
+            self.full_name, shown = run.get("name") or launcher_name(run["command"]), self.m.launcher_label(run)
+        else:
+            self.full_name = s["name"] or "llama-server"
+            shown = self.m.short(self.full_name)
+        self.name.config(text=f"{shown} {port_of(self.url)}")
         self.bar.delete("all")
 
         strata = s["kind"] == "strata"
@@ -1929,7 +2005,7 @@ class Row:
         if state in ("starting", "loading"):
             secs = int(time.monotonic() - (started_at or time.monotonic()))
             self.set_button(None, f"… {secs}s", YELLOW)
-        elif state in ("stopping", "unloading"):
+        elif state in ("stopping", "unloading", "restarting"):
             self.set_button(None, "…", YELLOW)
         elif strata and s["up"] and not s["loaded"]:
             self.set_button("load", "▶ Load", GREEN)
@@ -1968,7 +2044,7 @@ class Row:
         self.speed.config(text=f"{s['out_rate']:.1f} tok/s" if s["out_rate"] else "-- tok/s", fg=live)
         self.total.config(text=f"· {fmt_k(s['total'])} tok", fg=live)
         self.pp.config(text=f"· {s['pp_rate']:.0f} ppts" if s["pp_rate"] else "· -- ppts")
-        self.ctx.config(text=f"{fmt_k(s['used'])} / {fmt_k(s['ctx'])}" if s["ctx"] else "-- / --", fg=live)
+        self.ctx.config(text=f"{fmt_k(s['used'])} / {fmt_ctx(s['ctx'])}" if s["ctx"] else "-- / --", fg=live)
         frac = min(1.0, s["used"] / s["ctx"]) if s["ctx"] else 0.0
         color = GREEN if frac < 0.6 else YELLOW if frac < 0.85 else RED
         self.bar.create_rectangle(0, 0, BAR_W, BAR_H, fill=BAR_BG, outline="")
@@ -1990,6 +2066,7 @@ class Meter:
         self.extra_rows: dict[tuple[str, str], Row] = {}  # (url, launcher name) -> row of a port's other launchers
         self._extras_shown: list[tuple[str, str]] = []
         self._closing = False
+        self._was_up: dict[str, bool] = {}
         self._dx = self._dy = None  # drag offset, set when a press on the bar starts a drag
 
         self.root = tk.Tk()
@@ -2122,13 +2199,34 @@ class Meter:
         threading.Thread(target=work, daemon=True).start()
 
     def short(self, name: str) -> str:
-        """The user's short name for a model or launcher, if they set one."""
+        """The user's short name for a model no launcher of theirs started."""
         return self.cfg["short_names"].get(name) or name
+
+    @staticmethod
+    def launcher_label(lch: dict) -> str:
+        return lch.get("short") or lch.get("name") or launcher_name(lch["command"])
+
+    def running_launcher(self, url: str, s: dict) -> dict | None:
+        """The launcher whose server is running on a port, as far as can be told: the one this app started there,
+        else the only one of the right kind (Strata or not) for the model the server reports."""
+        lchs = [lch for lch in self.cfg["launchers"] if launcher_url(lch["command"]) == url
+                and is_strata_launcher(lch) == (s["kind"] == "strata")]
+        active = self.launchers.active.get(url)
+        if active:
+            for lch in lchs:
+                if lch.get("name") == active.get("name"):
+                    return lch
+        same = [lch for lch in lchs if s["name"] and model_key(lch) == s["name"]] or lchs
+        return same[0] if same else None
 
     def display_name(self, url: str) -> str:
         p = self.pollers.get(url)
-        lch = self.launchers.for_url(url)
-        return self.short((p.name if p else "") or (lch.get("name") if lch else "") or port_of(url))
+        s = p.snapshot() if p else None
+        if s and s["up"]:
+            run = self.running_launcher(url, s)
+            return self.launcher_label(run) if run else self.short(s["name"] or port_of(url))
+        lch = self.launchers.active.get(url) or self.launchers.for_url(url)
+        return self.launcher_label(lch) if lch else port_of(url)
 
     def row_at(self, widget) -> "Row | None":
         for row in list(self.row_widgets.values()) + list(self.extra_rows.values()):
@@ -2149,11 +2247,17 @@ class Meter:
             if state:
                 out.append((f"{name}: {state}…", lambda: None, False))
             elif up and snap["kind"] == "strata":
+                run = self.running_launcher(url, snap)
+                if run and is_local(url):
+                    out.append((f"Restart {name}", lambda u=url, r=run: self.launchers.restart(u, r), True))
                 if snap["loaded"]:
                     out.append((f"Unload {name}", lambda u=url: self.launchers.strata(u, "unload"), True))
                 else:
                     out.append((f"Load {name}", lambda u=url: self.launchers.strata(u, "load"), True))
             elif up and is_local(url):
+                run = self.running_launcher(url, snap)
+                if run:
+                    out.append((f"Restart {name}", lambda u=url, r=run: self.launchers.restart(u, r), True))
                 out.append((f"Stop {name}", lambda u=url: self.launchers.stop(u), True))
             elif not up and lch:
                 out.append((f"Start {name}", lambda lc=lch: self.launchers.start(lc), True))
@@ -2211,13 +2315,14 @@ class Meter:
             if key in shown:
                 continue
             shown.add(key)
-            m.add_command(label=f"Start {self.short(lch.get('name'))} ({port_of(url)})",
+            m.add_command(label=f"Start {self.launcher_label(lch)} ({port_of(url)})",
                           command=lambda lc=lch: self.launchers.start(lc))
         if m.index("end") is not None:
             m.add_separator()
         row = self.row_at(e.widget)
         if row and row.full_name:
-            m.add_command(label=f"Short name for {row.full_name}…", command=lambda n=row.full_name: ShortNameDialog(self, n))
+            m.add_command(label=f"Short name for {row.full_name}…",
+                          command=lambda r=row: ShortNameDialog(self, r.full_name, r.url, r.target))
         m.add_command(label="Servers & launchers…", command=self.open_servers)
         m.add_command(label="Find servers now", command=lambda: self.auto_find(report=True))
         m.add_separator()
@@ -2393,6 +2498,9 @@ class Meter:
             state = self.launchers.busy(url)
             if s["up"]:
                 self.launchers.failed.pop(url, None)
+            elif self._was_up.get(url) and not state:  # it stopped: who started it no longer names the port
+                self.launchers.active.pop(url, None)
+            self._was_up[url] = s["up"]
             row.update(s, self.launchers.active.get(url) if state else self.launchers.for_url(url), state,
                        self.launchers.started_at.get(url), self.launchers.failed.get(url, ""))
             if not s["up"] and not state:
@@ -2409,7 +2517,7 @@ class Meter:
                 lines.append(f"{label}: unloaded")
             elif s["up"]:
                 lines.append(f"{label}: {s['out_rate']:.1f} tok/s · {fmt_k(s['total'])} tok · "
-                             f"{fmt_k(s['used'])}/{fmt_k(s['ctx'])}")
+                             f"{fmt_k(s['used'])}/{fmt_ctx(s['ctx'])}")
             else:
                 lines.append(f"{label}: stopped")
         self.tray.set_status("\n".join(lines) or f"{APP_NAME}: no server running", any_busy)

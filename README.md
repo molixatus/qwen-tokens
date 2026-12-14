@@ -67,18 +67,19 @@ On a Strata row the button is **■ Unload** / **▶ Load**: Unload asks Strata 
 
 **Starting Strata:** if Strata is installed, the app adds a launcher for each model set up in Strata (`%LOCALAPPDATA%\Strata\launch\*.json`), started the way Strata starts it. When a Strata launcher and a llama-server launcher use the same port, **▶ Start** prefers Strata (unless you mark another launcher ★), and falls back to llama-server only if Strata's files are missing. It follows Strata's updates by itself. Set `"find_strata": false` in the config file to turn this off.
 
-**Editing a Strata launcher** edits its Strata launch profile (`%LOCALAPPDATA%\Strata\launch\<name>.json`) directly: its port and its engine options (the profile's `"args"`), one option per line. Strata treats options changed this way as your own (`user_args`), so its setup and the Strata app keep them. Save writes the file right away, and the change applies from the next start, whether the app or Strata starts it. A copy of the old file is kept in `%APPDATA%\QwenTokens\strata-backups`. **Open the file** opens it in your JSON editor. **Duplicate** on a Strata launcher copies its profile to `%APPDATA%\QwenTokens\strata\`, so each copy keeps its own settings and Strata's own list stays unchanged.
+**Editing a Strata launcher** edits its Strata launch profile (`%LOCALAPPDATA%\Strata\launch\<name>.json`) directly: its port and its engine options (the profile's `"args"`), one option per line. Strata treats options changed this way as your own (`user_args`), so its setup and the Strata app keep them. Save writes the file right away. Strata reads it only when its server starts (Load doesn't re-read it), so if that server is running, the window offers **Restart now**; the bar's right-click menu also has **Restart**. A copy of the old file is kept in `%APPDATA%\QwenTokens\strata-backups`. **Open the file** opens it in your JSON editor. **Duplicate** on a Strata launcher copies its profile to `%APPDATA%\QwenTokens\strata\`, so each copy keeps its own settings and Strata's own list stays unchanged.
 
 ### Launchers
 
 A launcher is the `llama-server` command line that starts a server. Set them up in right-click → **Servers & launchers…**, which lists each port with the launchers that start it underneath:
 
 ```
-▾ :8080   127.0.0.1:8080                         offline
-    ★ qwen4-35b-a3b-ud-q4_k_xl (Strata)           ▶ Start runs this · Strata
-      qwen4-35b-a3b-ud-q4_k_xl (llamaserver)      own Start row · PowerShell script
-▾ :8081   127.0.0.1:8081                         offline
-    ★ qwen4-35b-a3b-ud-iq3_xxs (Strata)           ▶ Start runs this · Strata
+Port / launcher                             Short name        Type
+▾ :8080    127.0.0.1                                                   running · ctx 128K
+   ★  qwen4-35b-a3b-ud-q4_k_xl (Strata)       qwen4-q4-strata   Strata    ▶ Start runs this
+      qwen4-35b-a3b-ud-q4_k_xl (llamaserver)                    Script    own Start row
+▾ :8081    127.0.0.1                                                   offline
+   ★  qwen4-35b-a3b-ud-iq3_xxs (Strata)       qwen4-iq3-strata  Strata    ▶ Start runs this
 ```
 
 - **Copy from running server** (easiest): start your server the way you normally do, select its port, and press this. It copies the exact command line of the running process into a new launcher.
@@ -106,7 +107,9 @@ The app doesn't stop servers when it quits; they keep running until you stop the
 
 ### Short names
 
-Right-click a row → **Short name for …** to show a shorter name, such as `Q4 XL`, on the bar, in the menus and in the tray. Launcher windows have a **Short name on the bar** box too; it also names the launcher's model on its port's row once the server runs, unless that model already has a short name.
+Each launcher can have its own short name, such as `Q4 Strata`, shown on the bar, in the menus and in the tray. Set it in the launcher's window (**Short name on the bar**), or right-click its row → **Short name for …**. A running server's row shows the short name of the launcher that started it: the one this app started, or else the launcher of the same kind (Strata or llama-server) for the model the server reports. A server no launcher matches can be given a short name for its model the same way.
+
+Context sizes are shown the way models name them, so 131072 shows as `128K`.
 
 ### Tray icon
 
