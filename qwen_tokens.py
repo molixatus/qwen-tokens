@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.8.3"
+VERSION = "1.9.0"
 POLL_S = 0.5
 NAME_RETRY_S = 10
 FIND_EVERY_S = 30  # background auto-find interval
@@ -1331,6 +1331,158 @@ class ShortNameDialog:
         self.win.destroy()
 
 
+# --------------------------------------------------------------------------- fitting to the hardware
+
+# llama-server options that change how much memory the model needs: passed on to llama-fit-params (not the user's
+# own -ot: llama-fit-params refuses to fit when tensor overrides are set, so its fit leaves a little extra room)
+FIT_INPUT_FLAGS = {"-c", "--ctx-size", "-np", "--parallel", "-fa", "--flash-attn", "-ctk", "--cache-type-k", "-ctv",
+                   "--cache-type-v", "-b", "--batch-size", "-ub", "--ubatch-size",
+                   "--load-mode", "-lzm", "--lazy-mode", "-sm", "--split-mode", "-ts", "--tensor-split", "-mg",
+                   "--main-gpu", "-dev", "--device", "--no-mmap", "-kvu", "--kv-unified", "--swa-full"}
+# the options llama-fit-params decides; a fit replaces the launcher's own
+FIT_OUTPUT_FLAGS = {"-ngl", "--gpu-layers", "--n-gpu-layers", "--n-cpu-moe", "-ncmoe", "--cpu-moe", "-cmoe"}
+
+
+def command_groups(command: str) -> list[list[str]]:
+    """The server command of a launcher (a script's & line onwards, variables filled in) as [option, values...] groups;
+    the first group is the program."""
+    text = expand_ps(command)
+    if is_script(command):
+        lines = text.split("\n")
+        start = next((i for i, ln in enumerate(lines) if ln.strip().startswith("&")), 0)
+        text = "\n".join(lines[start:])
+    tokens = [t.strip('"') if t.count('"') == 2 and t[0] == t[-1] == '"' else t for t in split_command(parse_command(text))]
+    groups: list[list[str]] = []
+    for t in tokens:
+        if is_flag(t) or not groups:
+            groups.append([t])
+        else:
+            groups[-1].append(t)
+    return groups
+
+
+def llama_fit(command: str) -> dict:
+    """Runs llama.cpp's llama-fit-params for a llama-server launcher: how many layers fit on the GPU, and which
+    expert weights go to the CPU, for the memory free right now. {"ngl", "ot": [...], "args"} or {"error"}."""
+    groups = command_groups(command)
+    if not groups:
+        return {"error": "the launcher has no command"}
+    exe = os.path.join(os.path.dirname(groups[0][0].strip('"')), "llama-fit-params.exe")
+    if not os.path.isfile(exe):
+        return {"error": f"this llama.cpp build has no llama-fit-params.exe (looked in {os.path.dirname(exe)})"}
+    model = next((g[1] for g in groups if g[0] in ("-m", "--model") and len(g) > 1), "")
+    if not model:
+        return {"error": "the command has no -m model"}
+    args = [exe, "-m", model]
+    for g in groups[1:]:
+        if g[0] in FIT_INPUT_FLAGS:
+            args += g
+    if any(g[0].startswith("--spec") or g[0] in ("-md", "--model-draft") for g in groups):
+        args += ["--fit-target", "1536"]  # a drafter needs memory the fit doesn't see: leave more room
+    try:
+        out = subprocess.run(args, capture_output=True, text=True, timeout=180, creationflags=NO_WINDOW,
+                             encoding="utf-8", errors="replace")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"error": f"llama-fit-params didn't finish: {e}"}
+    line = next((ln for ln in reversed(out.stdout.splitlines()) if "-ngl" in ln), "")
+    if not line:
+        why = [ln for ln in (out.stderr + out.stdout).splitlines() if "error" in ln.lower()]
+        return {"error": (why[-1].strip() if why else "llama-fit-params gave no answer")[:200]}
+    toks = [t.strip('"') for t in split_command(line)]
+    ngl = next((toks[i + 1] for i, t in enumerate(toks) if t == "-ngl" and i + 1 < len(toks)), "")
+    ots = [toks[i + 1] for i, t in enumerate(toks) if t in ("-ot", "--override-tensor") and i + 1 < len(toks)]
+    return {"ngl": ngl, "ot": ots, "args": args}
+
+
+def fitted_text(text: str, ngl: str, ots: list[str]) -> str:
+    """The launcher's text with the fit applied, one option per line as the editor lays it out: -ngl set, the old
+    --n-cpu-moe and fitted -ot lines replaced by the new -ot."""
+    lines = text.split("\n")
+    out, at = [], None
+    for ln in lines:
+        st = ln.strip().rstrip("`").strip()
+        flag = st.split(" ", 1)[0] if st else ""
+        if flag in FIT_OUTPUT_FLAGS - {"-ngl", "--gpu-layers", "--n-gpu-layers"}:
+            continue
+        if flag in ("-ot", "--override-tensor") and "blk\\." in st:
+            continue  # an earlier fit's
+        if flag in ("-ngl", "--gpu-layers", "--n-gpu-layers"):
+            indent = ln[: len(ln) - len(ln.lstrip())]
+            ln = f"{indent}{flag} {ngl}" + (" `" if ln.rstrip().endswith("`") else "")
+            at = len(out)
+        out.append(ln)
+    if at is None:  # no -ngl yet: after the program line
+        at = next((i for i, ln in enumerate(out) if ln.strip().startswith("&") or ln.strip().startswith('"')), 0)
+        out.insert(at + 1, f"  -ngl {ngl} `")
+        at += 1
+    if not out[at].rstrip().endswith("`"):
+        out[at] += " `"
+    indent = out[at][: len(out[at]) - len(out[at].lstrip())] or "  "
+    last_ot_line = f'{indent}-ot "{",".join(ots)}"' if ots else ""
+    if last_ot_line:
+        later = any(ln.strip() and not ln.strip().startswith("#") for ln in out[at + 1:])
+        out.insert(at + 1, last_ot_line + (" `" if later else ""))
+    return "\n".join(out)
+
+
+# Strata options that depend on the graphics card and memory, which Strata's setup chooses for this PC
+STRATA_HW_FLAGS = ("--vram-reserve-mib", "--kv", "--kv-resident", "--expert-cache", "--prefill", "--spec")
+
+
+def strata_reference(prof: dict) -> tuple[str, dict] | None:
+    """Strata's own launch profile for the same model (the one Strata set up and tuned on this PC)."""
+    folder = os.path.join(STRATA_DIR, "launch")
+    try:
+        names = sorted(fn for fn in os.listdir(folder) if fn.endswith(".json") and fn.count(".") == 1)
+    except OSError:
+        return None
+    for fn in names:
+        path = os.path.join(folder, fn)
+        try:
+            ref = read_profile(path)
+        except (OSError, ValueError):
+            continue
+        if ref.get("model_name") == prof.get("model_name") and ref.get("exe") == prof.get("exe"):
+            return path, ref
+    return None
+
+
+def strata_hw_values(ref: dict) -> dict[str, list[str]]:
+    """The hardware options Strata generated for its profile (before anyone's hand edits)."""
+    args = [str(a) for a in (ref.get("args_derived") or ref.get("args_written") or ref.get("args") or [])]
+    groups: dict[str, list[str]] = {}
+    cur = None
+    for a in args:
+        if a.startswith("--"):
+            cur = a
+            groups[cur] = []
+        elif cur:
+            groups[cur].append(a)
+    return {f: groups[f] for f in STRATA_HW_FLAGS if f in groups}
+
+
+def strata_tune_note(ref_path: str) -> str:
+    """What Strata's tuner measured for a profile, if it ran."""
+    try:
+        with open(ref_path[:-5] + ".tune.json", encoding="utf-8") as f:
+            res = (json.load(f).get("result") or {})
+    except (OSError, ValueError):
+        return ""
+    tok = (res.get("values") or {}).get("tuned_tok_s") or (res.get("values") or {}).get("base_tok_s")
+    msg = res.get("message") or ""
+    return f"Strata's tuner on this PC: {tok} tok/s. {msg}".strip() if tok else msg
+
+
+def replace_text(t: tk.Text, text: str) -> None:
+    """Replaces a text box's contents as one step that Ctrl+Z undoes."""
+    t.config(autoseparators=False)
+    t.edit_separator()
+    t.delete("1.0", "end")
+    t.insert("1.0", text)
+    t.edit_separator()
+    t.config(autoseparators=True)
+
+
 class LauncherDialog:
     """Add or edit one launcher: a name and the command line that starts the server."""
 
@@ -1377,11 +1529,48 @@ class LauncherDialog:
         self.describe()
 
         btns = tk.Frame(w, bg=BG)
-        btns.grid(row=7, column=0, columnspan=2, sticky="e")
-        styled_button(btns, "Cancel", w.destroy).pack(side="left")
-        styled_button(btns, "Save", self.save, primary=True).pack(side="left", padx=(6, 0))
+        btns.grid(row=7, column=0, columnspan=2, sticky="we")
+        self.fit_btn = styled_button(btns, "Fit to my GPU", self.fit)
+        self.fit_btn.pack(side="left")
+        styled_button(btns, "Save", self.save, primary=True).pack(side="right")
+        styled_button(btns, "Cancel", w.destroy).pack(side="right", padx=(0, 6))
         w.bind("<Escape>", lambda _e: w.destroy())
         show_window(w, self.cmd)
+
+    def fit(self) -> None:
+        """llama.cpp's own fit: the most layers and expert weights the GPU's free memory holds, written into the box."""
+        c = self.command()
+        if not c or STRATA_CONTROL.search(c):
+            self.info.config(text="Fit works for llama-server launchers.", fg=DIM)
+            return
+        busy = [port_of(u) for u, p in self.parent.m.pollers.items()
+                if is_local(u) and p.snapshot()["up"] and p.snapshot()["loaded"]]
+        self.info.config(text="Measuring what fits in the graphics memory free now…", fg=DIM)
+        self.fit_btn.config(state="disabled")
+
+        def work():
+            res = llama_fit(c)
+
+            def done():
+                if not window_alive(self.win):
+                    return
+                self.fit_btn.config(state="normal")
+                if res.get("error"):
+                    self.info.config(text=f"✗ Couldn't fit: {res['error']}", fg=RED)
+                    return
+                replace_text(self.cmd, fitted_text(self.cmd.get("1.0", "end-1c"), res["ngl"], res["ot"]))
+                self.highlight()
+                layers = sorted({int(n) for o in res["ot"] for n in re.findall(r"blk\\\.(\d+)\\\.", o)})
+                cpu = f"; expert weights of layers {layers[0]}-{layers[-1]} stay on the CPU" if layers else \
+                    "; everything fits on the GPU"
+                note = (f" Another model is loaded on the GPU ({', '.join(busy)}), so this leaves room for it: "
+                        "stop or unload it and fit again to use the whole card.") if busy else ""
+                self.info.config(text=f"✓ Fitted by llama.cpp: -ngl {res['ngl']}{cpu}. Check it and press Save; "
+                                      f"Ctrl+Z undoes it.{note}", fg=YELLOW if busy else GREEN)
+
+            self.parent.m.commands.put(done)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def command(self) -> str:
         text = self.cmd.get("1.0", "end-1c")
@@ -1532,9 +1721,10 @@ class StrataDialog:
                              justify="left", wraplength=720)
         self.info.grid(row=7, column=0, columnspan=2, sticky="we", pady=(0, 10))
         btns = tk.Frame(w, bg=BG)
-        btns.grid(row=8, column=0, columnspan=2, sticky="e")
-        styled_button(btns, "Cancel", w.destroy).pack(side="left")
-        styled_button(btns, "Save", self.save, primary=True).pack(side="left", padx=(6, 0))
+        btns.grid(row=8, column=0, columnspan=2, sticky="we")
+        styled_button(btns, "Strata's values for this PC", self.fit).pack(side="left")
+        styled_button(btns, "Save", self.save, primary=True).pack(side="right")
+        styled_button(btns, "Cancel", w.destroy).pack(side="right", padx=(0, 6))
         w.bind("<Escape>", lambda _e: w.destroy())
         show_window(w, self.text)
 
@@ -1552,6 +1742,38 @@ class StrataDialog:
                     t.tag_add("flag", a, b)
                 elif tok.startswith('"') or "\\" in tok:
                     t.tag_add("string", a, b)
+
+    def fit(self) -> None:
+        """Strata's own hardware values for this model (what its setup chose for this PC, and its tuner checked)
+        written into the options; other options stay as they are."""
+        ref = strata_reference(self.prof)
+        hw = strata_hw_values(ref[1]) if ref else {}
+        if not hw:
+            self.info.config(text="✗ Strata hasn't set this model up on this PC, so it has no values to use.", fg=RED)
+            return
+        groups: list[list[str]] = []
+        for a in parse_args(self.text.get("1.0", "end-1c")):
+            if a.startswith("--") or not groups:
+                groups.append([a])
+            else:
+                groups[-1].append(a)
+        changes = []
+        for flag, values in hw.items():
+            old = next((g for g in groups if g[0] == flag), None)
+            if old is None:
+                groups.append([flag, *values])
+                changes.append(f"{flag} {' '.join(values)} (added)")
+            elif old[1:] != values:
+                changes.append(f"{flag} {' '.join(old[1:])} → {' '.join(values)}")
+                old[1:] = values
+        if not changes:
+            self.info.config(text="✓ These options already match Strata's values for this PC. "
+                                  + strata_tune_note(ref[0]), fg=GREEN)
+            return
+        replace_text(self.text, format_args([a for g in groups for a in g]))
+        self.highlight()
+        self.info.config(text="✓ Set to Strata's values for this PC: " + "; ".join(changes) + ". "
+                              + strata_tune_note(ref[0]) + " Press Save to keep them; Ctrl+Z undoes it.", fg=GREEN)
 
     def problem(self, args: list[str], port: str) -> str:
         if not port.isdigit() or not 0 < int(port) < 65536:
