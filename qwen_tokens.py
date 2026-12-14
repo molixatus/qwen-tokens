@@ -34,7 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 POLL_S = 0.5
 NAME_RETRY_S = 10
 FIND_EVERY_S = 30  # background auto-find interval
@@ -528,7 +528,9 @@ class Launchers:
         if self.state.get(url):
             return
         strata = [x for x in self.m.cfg["launchers"] if is_strata_launcher(x) and launcher_url(x["command"]) == url]
-        if strata and not is_strata_launcher(lch):  # Start prefers Strata: say why it isn't using it
+        preferred = self.for_url(url) or {}
+        if strata and not is_strata_launcher(lch) and preferred.get("name") == name:
+            # ▶ Start prefers Strata, so it only gets here when Strata's launcher can't run: say why
             why = missing_files(current_strata_paths(strata[0])["command"], strata[0].get("cwd"))
             note = (f"Strata's launcher for {port_of(url)} can't run ({'file not found: ' + why[0] if why else 'Strata not found'}); "
                     f"starting {name} with llama-server instead.")
@@ -538,7 +540,7 @@ class Launchers:
         self.started_at[url] = time.monotonic()
         self.failed.pop(url, None)
         self.m.ensure_row(url)
-        log = self.log_path(lch)
+        log_file = self.log_path(lch)
         missing = missing_files(lch["command"], lch.get("cwd"))
         if missing:
             self.done(url, f"{name} can't start: file not found: {missing[0]}",
@@ -551,7 +553,7 @@ class Launchers:
                 return
             try:
                 os.makedirs(LOG_DIR, exist_ok=True)
-                logf = open(log, "w", encoding="utf-8", errors="replace")
+                logf = open(log_file, "w", encoding="utf-8", errors="replace")
                 run = lch["command"]
                 if is_script(run):  # a PowerShell script: save it and let PowerShell run it
                     path = os.path.join(CONFIG_DIR, "scripts", f"{safe_name(name)}.ps1")
@@ -573,14 +575,14 @@ class Launchers:
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
                     time.sleep(0.3)  # let the log finish
-                    why = failure_reason(log) or f"exit code {proc.returncode}"
-                    self.done(url, f"{name} stopped while loading: {why}. Log: {log}", fail=why)
+                    why = failure_reason(log_file) or f"exit code {proc.returncode}"
+                    self.done(url, f"{name} stopped while loading: {why}. Log: {log_file}", fail=why)
                     return
                 if health_ok(url):
                     self.done(url, f"{name} is ready on {port_of(url)}.")
                     return
                 time.sleep(2)
-            self.done(url, f"{name} is still loading after {START_TIMEOUT_S // 60} minutes. Log: {log}")
+            self.done(url, f"{name} is still loading after {START_TIMEOUT_S // 60} minutes. Log: {log_file}")
 
         threading.Thread(target=work, daemon=True).start()
         self.m.tray.refresh()
