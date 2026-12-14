@@ -34,7 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 POLL_S = 0.5
 NAME_RETRY_S = 10
 FIND_EVERY_S = 30  # background auto-find interval
@@ -482,6 +482,13 @@ class Launchers:
         name = lch.get("name") or launcher_name(lch["command"])
         if self.state.get(url):
             return
+        strata = [x for x in self.m.cfg["launchers"] if is_strata_launcher(x) and launcher_url(x["command"]) == url]
+        if strata and not is_strata_launcher(lch):  # Start prefers Strata: say why it isn't using it
+            why = missing_files(current_strata_paths(strata[0])["command"], strata[0].get("cwd"))
+            note = (f"Strata's launcher for {port_of(url)} can't run ({'file not found: ' + why[0] if why else 'Strata not found'}); "
+                    f"starting {name} with llama-server instead.")
+            log.warning("%s", note)
+            self.m.tray.notify(note)
         self.state[url] = "starting"
         self.started_at[url] = time.monotonic()
         self.failed.pop(url, None)
@@ -1101,10 +1108,27 @@ class LauncherDialog:
         if c:
             self.info.config(text=f"Will serve {launcher_url(c)} · model {launcher_name(c)}", fg=DIM)
 
+    def problem(self, c: str) -> str:
+        """Why a command can't run as a launcher, or ""."""
+        if not c:
+            return "Enter the command line."
+        names = sorted(set(re.findall(r"(?:^|[\s=(])(\$\w+)", c)))
+        if names:
+            return (f"This uses PowerShell variables ({', '.join(names[:3])}). A launcher runs one command, not a "
+                    "script: put the actual paths and numbers in their place.")
+        program = split_command(c)[0].strip('"')
+        if os.path.isabs(program) and not os.path.isfile(program):
+            return f"Program not found: {program}"
+        missing = missing_files(c, self.cwd.get().strip() or None)
+        if missing:
+            return f"File not found: {missing[0]}"
+        return ""
+
     def save(self) -> None:
         c = self.command()
-        if not c:
-            self.info.config(text="✗ Enter the command line.", fg=RED)
+        why = self.problem(c)
+        if why:
+            self.info.config(text=f"✗ {why}", fg=RED)
             return
         lch = {"name": self.name.get().strip() or launcher_name(c), "command": c, "cwd": self.cwd.get().strip()}
         self.parent.put_launcher(self.original, lch)
