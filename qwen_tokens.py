@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.7.1"
+VERSION = "1.7.2"
 POLL_S = 0.5
 NAME_RETRY_S = 10
 FIND_EVERY_S = 30  # background auto-find interval
@@ -2193,7 +2193,7 @@ class Meter:
         w.bind("<Button-3>", self.popup)
 
     # menu -----------------------------------------------------------------
-    def popup(self, e) -> None:
+    def popup(self, e) -> str:
         m = self.menu
         m.delete(0, "end")
         for label, fn, enabled in self.server_actions():
@@ -2253,6 +2253,9 @@ class Meter:
                 import ctypes
 
                 ctypes.windll.user32.PostMessageW(hwnd, 0, 0, 0)  # WM_NULL: what Windows asks for after a popup menu
+        # the bar window's own binding would open the menu a second time (a click on a label reaches both): the first
+        # click on an item only closed the first menu
+        return "break"
 
     def toggle_compact(self, flip: bool = False) -> None:
         if flip:
