@@ -88,7 +88,7 @@ A launcher is the `llama-server` command line that starts a server. Set them up 
   ```
 
   Saving checks the script with PowerShell's own syntax check, and checks that the program and model files exist. Simple assignments like `$ModelPath = "..."` are filled in so the window can show the port and model. Stop shuts down the server and the script together.
-- When several launchers use the same port, the row's **▶ Start** uses the first one, which is Strata if there's a Strata launcher. Right-click the bar to start any of the others.
+- When several launchers use the same port, the port's row uses the first one, which is Strata if there's a Strata launcher. Each of the others gets its own row underneath with its own **▶ Start**, shown while that port's server isn't running. They're also in the right-click menu.
 - The server's output goes to `%APPDATA%\QwenTokens\logs\<name>.log`.
 - A launcher's server always has a row, so it can be started when it isn't running.
 

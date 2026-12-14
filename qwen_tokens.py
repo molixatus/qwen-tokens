@@ -34,7 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 POLL_S = 0.5
 NAME_RETRY_S = 10
 FIND_EVERY_S = 30  # background auto-find interval
@@ -505,6 +505,7 @@ class Launchers:
         self.started_at: dict[str, float] = {}
         self.procs: dict[str, subprocess.Popen] = {}
         self.failed: dict[str, str] = {}  # url -> why the last start failed (shown on the bar)
+        self.active: dict[str, dict] = {}  # url -> the launcher last started there (names the row while it loads)
 
     def for_url(self, url: str) -> dict | None:
         """The launcher Start uses for a server address: the first listed (Strata comes first) whose files exist."""
@@ -539,6 +540,7 @@ class Launchers:
         self.state[url] = "starting"
         self.started_at[url] = time.monotonic()
         self.failed.pop(url, None)
+        self.active[url] = lch
         self.m.ensure_row(url)
         log_file = self.log_path(lch)
         missing = missing_files(lch["command"], lch.get("cwd"))
@@ -644,6 +646,7 @@ class Launchers:
             self.started_at.pop(url, None)
             if fail:
                 self.failed[url] = fail
+                self.active.pop(url, None)
             self.m.tray.notify(message)
             self.m.tray.refresh()
 
@@ -1424,9 +1427,10 @@ class ServersDialog:
 class Row:
     """One server's line on the bar. All rows share one grid, so their columns line up."""
 
-    def __init__(self, meter: "Meter", url: str):
+    def __init__(self, meter: "Meter", url: str, launcher: dict | None = None):
         self.m = meter
         self.url = url
+        self.fixed = launcher  # an extra launcher's row: it starts this one, not the port's preferred launcher
         f = meter.rows
         self.dot = tk.Label(f, text="●", bg=BG, fg=DIM, font=FONT_DIM)
         self.name = tk.Label(f, text="", bg=BG, fg=DIM, font=FONT_SMALL)
@@ -1469,7 +1473,7 @@ class Row:
             else:
                 self._armed_until = time.monotonic() + 3
         elif self._action == "start":
-            lch = self.m.launchers.for_url(self.url)
+            lch = self.fixed or self.m.launchers.for_url(self.url)
             if lch:
                 self.m.launchers.start(lch)
         elif self._action == "load":
@@ -1479,6 +1483,16 @@ class Row:
     def set_button(self, action: str | None, text: str, color: str) -> None:
         self._action, self._btn_fg = action, color
         self.btn.config(text=text, fg=color, cursor="hand2" if action else "")
+
+    def update_extra(self) -> None:
+        """An extra launcher for a port whose server isn't running: its name and ▶ Start."""
+        self.name.config(text=f"{self.fixed.get('name') or launcher_name(self.fixed['command'])} {port_of(self.url)}")
+        self.dot.config(fg=DIM)
+        self.speed.config(text="stopped", fg=DIM)
+        for w in (self.total, self.pp, self.ctx):
+            w.config(text="")
+        self.bar.delete("all")
+        self.set_button("start", "▶ Start", GREEN)
 
     def update(self, s: dict, launcher: dict | None, state: str, started_at: float | None, failed: str = "") -> None:
         name = s["name"] or (launcher or {}).get("name") or "llama-server"
@@ -1548,6 +1562,8 @@ class Meter:
         self.found: set[str] = set()  # running servers found automatically (not pinned)
         self._dialog: ServersDialog | None = None
         self._order: list[str] = []
+        self.extra_rows: dict[tuple[str, str], Row] = {}  # (url, launcher name) -> row of a port's other launchers
+        self._extras_shown: list[tuple[str, str]] = []
         self._closing = False
         self._dx = self._dy = None  # drag offset, set when a press on the bar starts a drag
 
@@ -1592,6 +1608,31 @@ class Meter:
         urls += sorted(self.found, key=lambda u: (port_of(u), u))
         return list(dict.fromkeys(urls))
 
+    def extra_launchers(self, url: str) -> list[dict]:
+        """The launchers for a port other than the one its row's ▶ Start uses."""
+        preferred = (self.launchers.for_url(url) or {}).get("name")
+        out, seen = [], {preferred}
+        for lch in self.cfg["launchers"]:
+            if launcher_url(lch["command"]) == url and lch.get("name") not in seen:
+                seen.add(lch.get("name"))
+                out.append(lch)
+        return out
+
+    def sync_extra_rows(self) -> None:
+        want = {(url, lch.get("name")): lch for url in self._order for lch in self.extra_launchers(url)}
+        for key in list(self.extra_rows):
+            if key not in want:
+                self.extra_rows.pop(key).destroy()
+        for key, lch in want.items():
+            if key in self.extra_rows:
+                self.extra_rows[key].fixed = lch
+                continue
+            row = Row(self, key[0], lch)
+            for w in row.widgets:
+                if w is not row.btn:
+                    self.bind_bar(w)
+            self.extra_rows[key] = row
+
     def sync_rows(self) -> None:
         urls = self.row_order()
         for url in list(self.pollers):
@@ -1607,6 +1648,7 @@ class Meter:
                         self.bind_bar(w)
                 self.row_widgets[url] = row
         self._order = urls
+        self.sync_extra_rows()
         self.relayout()
         self.tray.refresh()
 
@@ -1692,9 +1734,19 @@ class Meter:
     # layout ----------------------------------------------------------------
     def relayout(self) -> None:
         self.empty.grid_forget()
-        for i, url in enumerate(self._order):
+        compact = bool(self.cfg["compact"])
+        for row in self.extra_rows.values():
+            for w in row.widgets:
+                w.grid_forget()
+        i = 0
+        for url in self._order:
             if url in self.row_widgets:
-                self.row_widgets[url].layout(i, compact=bool(self.cfg["compact"]))
+                self.row_widgets[url].layout(i, compact=compact)
+                i += 1
+            for key in self._extras_shown:
+                if key[0] == url and key in self.extra_rows:
+                    self.extra_rows[key].layout(i, compact=compact)
+                    i += 1
         if not self._order:
             self.empty.grid(row=0, column=0)
 
@@ -1881,7 +1933,7 @@ class Meter:
             self.auto_find(report=False)
         self.forget_stale()
 
-        lines, any_busy = [], False
+        lines, any_busy, shown = [], False, []
         for url in self._order:
             p, row = self.pollers.get(url), self.row_widgets.get(url)
             if not p or not row:
@@ -1890,8 +1942,14 @@ class Meter:
             state = self.launchers.busy(url)
             if s["up"]:
                 self.launchers.failed.pop(url, None)
-            row.update(s, self.launchers.for_url(url), state, self.launchers.started_at.get(url),
-                       self.launchers.failed.get(url, ""))
+            row.update(s, self.launchers.active.get(url) if state else self.launchers.for_url(url), state,
+                       self.launchers.started_at.get(url), self.launchers.failed.get(url, ""))
+            if not s["up"] and not state:
+                for lch in self.extra_launchers(url):
+                    key = (url, lch.get("name"))
+                    if key in self.extra_rows:
+                        shown.append(key)
+                        self.extra_rows[key].update_extra()
             any_busy |= s["busy"]
             label = self.display_name(url)
             if state:
@@ -1904,6 +1962,9 @@ class Meter:
             else:
                 lines.append(f"{label}: stopped")
         self.tray.set_status("\n".join(lines) or f"{APP_NAME}: no server running", any_busy)
+        if shown != self._extras_shown:  # an extra launcher's row appears or goes when its port's server stops or starts
+            self._extras_shown = shown
+            self.relayout()
 
 
 # --------------------------------------------------------------------------- main
