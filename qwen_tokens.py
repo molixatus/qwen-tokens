@@ -34,7 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 POLL_S = 0.5
 NAME_RETRY_S = 10
 FIND_EVERY_S = 30  # background auto-find interval
@@ -959,6 +959,56 @@ def window_alive(w) -> bool:
         return False
 
 
+CMD_TOKEN = re.compile(r'(?:[^\s"]+|"[^"]*"?)+')
+
+
+def split_command(command: str) -> list[str]:
+    """A Windows command line split into arguments, keeping quotes ("C:\\a b\\x.exe" stays one piece)."""
+    return CMD_TOKEN.findall(command)
+
+
+def is_flag(token: str) -> bool:
+    return token.startswith("-") and not re.match(r"-\.?\d", token)  # "-1" is a value, not a flag
+
+
+def format_command(command: str) -> str:
+    """Show a command line the way it reads in PowerShell: the program, then one flag (and its values) per line."""
+    tokens = split_command(command)
+    if not tokens:
+        return ""
+    lines, cur = [], [tokens[0]]
+    for tok in tokens[1:]:
+        if is_flag(tok):
+            lines.append(cur)
+            cur = [tok]
+        else:
+            cur.append(tok)
+    lines.append(cur)
+    first = " ".join(lines[0])
+    if first.startswith('"'):
+        first = "& " + first  # PowerShell runs a quoted program path with &
+    out = [first] + ["  " + " ".join(ln) for ln in lines[1:]]
+    return " `\n".join(out)
+
+
+def parse_command(text: str) -> str:
+    """The single command line from the edit box: undoes the PowerShell layout (&, ` line breaks, # comments)."""
+    parts = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.endswith("`"):
+            line = line[:-1].rstrip()
+        parts.append(line)
+    command = " ".join(split_command(" ".join(parts)))
+    return re.sub(r"^&\s+", "", command)
+
+
+CMD_COLORS = {"program": "#7aa2f7", "flag": "#e27ae0", "string": "#9ece6a", "var": "#7aa2f7", "comment": "#6b7280",
+              "tick": "#6b7280"}
+
+
 class LauncherDialog:
     """Add or edit one launcher: a name and the command line that starts the server."""
 
@@ -972,13 +1022,27 @@ class LauncherDialog:
         self.name = tk.StringVar(value=lch.get("name", ""))
         styled_entry(w, self.name).grid(row=1, column=0, columnspan=2, sticky="we", ipady=4, pady=(2, 8))
 
-        tk.Label(w, text="Command line (the llama-server command that starts it)", bg=BG, fg=DIM,
+        tk.Label(w, text="Command line (the command that starts the server; PowerShell layout is fine)", bg=BG, fg=DIM,
                  font=FONT_SMALL).grid(row=2, column=0, columnspan=2, sticky="w")
-        self.cmd = tk.Text(w, width=70, height=7, font=("Consolas", 9), bg=BAR_BG, fg=FG, insertbackground=FG,
-                           relief="flat", wrap="char", highlightthickness=1, highlightcolor=GREEN,
-                           highlightbackground=SEP)
-        self.cmd.insert("1.0", lch.get("command", ""))
-        self.cmd.grid(row=3, column=0, columnspan=2, sticky="we", pady=(2, 8))
+        box = tk.Frame(w, bg=BG)
+        box.grid(row=3, column=0, columnspan=2, sticky="we", pady=(2, 8))
+        self.cmd = tk.Text(box, width=78, height=18, font=("Consolas", 10), bg=BAR_BG, fg=FG, insertbackground=FG,
+                           relief="flat", wrap="none", undo=True, highlightthickness=1, highlightcolor=GREEN,
+                           highlightbackground=SEP, padx=8, pady=6)
+        ys = tk.Scrollbar(box, orient="vertical", command=self.cmd.yview)
+        xs = tk.Scrollbar(box, orient="horizontal", command=self.cmd.xview)
+        self.cmd.config(yscrollcommand=ys.set, xscrollcommand=xs.set)
+        self.cmd.grid(row=0, column=0, sticky="nsew")
+        ys.grid(row=0, column=1, sticky="ns")
+        xs.grid(row=1, column=0, sticky="we")
+        box.columnconfigure(0, weight=1)
+        for tag, color in CMD_COLORS.items():
+            self.cmd.tag_configure(tag, foreground=color)
+        self.cmd.insert("1.0", format_command(lch.get("command", "")))
+        self.cmd.bind("<<Paste>>", lambda _e: self.win.after(1, self.tidy))
+        tidy = tk.Label(w, text="Tidy layout", bg=BG, fg=DIM, font=FONT_SMALL, cursor="hand2")
+        tidy.grid(row=2, column=1, sticky="e")
+        tidy.bind("<Button-1>", lambda _e: self.tidy())
 
         tk.Label(w, text="Working folder (optional)", bg=BG, fg=DIM, font=FONT_SMALL).grid(
             row=4, column=0, sticky="w")
@@ -998,9 +1062,41 @@ class LauncherDialog:
         show_window(w, self.cmd)
 
     def command(self) -> str:
-        return " ".join(self.cmd.get("1.0", "end").split())
+        return parse_command(self.cmd.get("1.0", "end"))
+
+    def tidy(self) -> None:
+        """Lay a pasted or edited command out one flag per line again."""
+        c = self.command()
+        if c:
+            self.cmd.delete("1.0", "end")
+            self.cmd.insert("1.0", format_command(c))
+        self.describe()
+
+    def highlight(self) -> None:
+        t = self.cmd
+        for tag in CMD_COLORS:
+            t.tag_remove(tag, "1.0", "end")
+        first = True
+        for n, line in enumerate(t.get("1.0", "end-1c").split("\n"), start=1):
+            if line.lstrip().startswith("#"):
+                t.tag_add("comment", f"{n}.0", f"{n}.end")
+                continue
+            for m in CMD_TOKEN.finditer(line):
+                tok, a, b = m.group(0), f"{n}.{m.start()}", f"{n}.{m.end()}"
+                if tok in ("&", "`"):
+                    t.tag_add("tick", a, b)
+                elif first:
+                    t.tag_add("program", a, b)
+                    first = False
+                elif is_flag(tok):
+                    t.tag_add("flag", a, b)
+                elif tok.startswith("$"):
+                    t.tag_add("var", a, b)
+                elif tok.startswith('"') or "\\" in tok:
+                    t.tag_add("string", a, b)
 
     def describe(self) -> None:
+        self.highlight()
         c = self.command()
         if c:
             self.info.config(text=f"Will serve {launcher_url(c)} · model {launcher_name(c)}", fg=DIM)
