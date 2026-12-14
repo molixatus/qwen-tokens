@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 POLL_S = 0.5
 NAME_RETRY_S = 10
 FIND_EVERY_S = 30  # background auto-find interval
@@ -1101,6 +1101,22 @@ def show_window(w: tk.Toplevel, focus=None) -> None:
     w.focus_force()
     if focus is not None:
         focus.focus_set()
+
+
+def activate(w) -> int:
+    """Makes a window the active one (Windows), returning its handle, or 0."""
+    if sys.platform != "win32":
+        return 0
+    try:
+        import ctypes
+
+        u = ctypes.windll.user32
+        hwnd = u.GetAncestor(w.winfo_id(), 2)  # GA_ROOT: Tk's outer window
+        if u.GetForegroundWindow() != hwnd and not u.SetForegroundWindow(hwnd):
+            log.info("couldn't make the bar the active window for its menu")
+        return hwnd
+    except Exception:  # noqa: BLE001
+        return 0
 
 
 def window_alive(w) -> bool:
@@ -2226,13 +2242,17 @@ class Meter:
         m.add_separator()
         m.add_command(label=f"{APP_NAME} {VERSION}", state="disabled")
         m.add_command(label="Quit", command=self.quit)
-        # Windows only gives a popup menu its clicks right away when the app owning it is in front: the bar usually isn't
-        # (the user is working in another window), so the first click went to bringing it forward
-        self.root.focus_force()
+        # Windows only gives a popup menu its clicks right away when its window is the active one, and Tk never activates
+        # a borderless window like the bar when it's clicked: without this the first click on an item only activated it
+        hwnd = activate(self.root)
         try:
             m.tk_popup(e.x_root, e.y_root)
         finally:
             m.grab_release()
+            if hwnd:
+                import ctypes
+
+                ctypes.windll.user32.PostMessageW(hwnd, 0, 0, 0)  # WM_NULL: what Windows asks for after a popup menu
 
     def toggle_compact(self, flip: bool = False) -> None:
         if flip:
