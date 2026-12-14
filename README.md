@@ -65,14 +65,22 @@ Strata servers are detected automatically (from `/health`) and read from Strata'
 
 On a Strata row the button is **■ Unload** / **▶ Load**: Unload asks Strata to give the GPU back (its server keeps running, and the next request loads the model again); Load loads it now. Strata refuses to unload while a prompt is running, and the notification says so.
 
-**Starting Strata:** if Strata is installed, the app adds a launcher for each model set up in Strata (`%LOCALAPPDATA%\Strata\launch\*.json`), started the way Strata starts it. When a Strata launcher and a llama-server launcher use the same port, **▶ Start** prefers Strata, and falls back to llama-server only if Strata's files are missing. It follows Strata's updates by itself. Set `"find_strata": false` in the config file to turn this off.
+**Starting Strata:** if Strata is installed, the app adds a launcher for each model set up in Strata (`%LOCALAPPDATA%\Strata\launch\*.json`), started the way Strata starts it. When a Strata launcher and a llama-server launcher use the same port, **▶ Start** prefers Strata (unless you mark another launcher ★), and falls back to llama-server only if Strata's files are missing. It follows Strata's updates by itself. Set `"find_strata": false` in the config file to turn this off.
 
 ### Launchers
 
-A launcher is the `llama-server` command line that starts a server. Set them up in right-click → **Servers & launchers…**:
+A launcher is the `llama-server` command line that starts a server. Set them up in right-click → **Servers & launchers…**, which lists each port with the launchers that start it underneath:
 
-- **Copy from running server** (easiest): start your server the way you normally do, select it under Servers, and press this. It copies the exact command line of the running process into a new launcher.
-- **Add…** / **Edit…** take a name, the command line, and an optional working folder. The command is shown the way PowerShell lays it out, one flag per line. The window shows which URL and model the command will serve (from `--port`, `--host` and `--alias`).
+```
+▾ :8080   127.0.0.1:8080                         offline
+    ★ qwen4-35b-a3b-ud-q4_k_xl (Strata)           ▶ Start runs this · Strata
+      qwen4-35b-a3b-ud-q4_k_xl (llamaserver)      own Start row · PowerShell script
+▾ :8081   127.0.0.1:8081                         offline
+    ★ qwen4-35b-a3b-ud-iq3_xxs (Strata)           ▶ Start runs this · Strata
+```
+
+- **Copy from running server** (easiest): start your server the way you normally do, select its port, and press this. It copies the exact command line of the running process into a new launcher.
+- **Add launcher…** (for the selected port) / **Edit…** (or double-click) take a name, the command line, and an optional working folder. The command is shown the way PowerShell lays it out, one flag per line. The window shows which URL and model the command will serve (from `--port`, `--host` and `--alias`).
 - **PowerShell scripts** work too. If the text uses `$variables`, the launcher is saved as a script and run with PowerShell, so it can set paths in variables, work out values such as the CPU core count, and start the server with `&`:
 
   ```powershell
@@ -88,7 +96,7 @@ A launcher is the `llama-server` command line that starts a server. Set them up 
   ```
 
   Saving checks the script with PowerShell's own syntax check, and checks that the program and model files exist. Simple assignments like `$ModelPath = "..."` are filled in so the window can show the port and model. Stop shuts down the server and the script together.
-- When several launchers use the same port, the port's row uses the first one, which is Strata if there's a Strata launcher. Each of the others gets its own row underneath with its own **▶ Start**, shown while that port's server isn't running. They're also in the right-click menu.
+- **Several launchers per port** let you keep different configurations side by side: **Duplicate** copies the selected launcher (named `… (2)`) and opens it for editing. **★ Use for Start** picks the one the port's **▶ Start** runs; without a ★ it's the first one, which is Strata if there's a Strata launcher. A ★ launcher whose files are missing is skipped. Each of the others gets its own row underneath with its own **▶ Start**, shown while that port's server isn't running. They're also in the right-click menu.
 - The server's output goes to `%APPDATA%\QwenTokens\logs\<name>.log`.
 - A launcher's server always has a row, so it can be started when it isn't running.
 
@@ -114,10 +122,10 @@ Only one copy runs at a time. Settings are saved in `%APPDATA%\QwenTokens\config
 
 **Automatic:** every 30 seconds the app looks for llama-servers running on this computer, on any port, and adds a row for each. A server it found that stops answering is removed after 30 seconds. **Find servers now** runs the search on demand.
 
-**Servers & launchers… window:**
+**Servers & launchers… window** (the same list as above, one entry per port):
 
 - **Auto-find** searches now and lists what it finds, with each model's name and context size.
-- **Add URL** pins a server so it always has a row, such as another machine on your network (`http://192.168.1.20:8080`). **Remove** unpins it; **Test** checks it.
+- **Add server URL** pins a server so it always has a row, such as another machine on your network (`http://192.168.1.20:8080`). **Test** checks the selected port. **Remove** on a port unpins it and removes its launchers; on a launcher it removes just that launcher. Nothing changes until you press **Save**.
 - **Find running servers automatically** turns the automatic search on or off.
 
 **At launch:** `--url` pins servers (repeat it for several):

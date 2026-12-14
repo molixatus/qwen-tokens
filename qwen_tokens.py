@@ -28,13 +28,14 @@ import sys
 import threading
 import time
 import tkinter as tk
+from tkinter import ttk
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.5.3"
+VERSION = "1.6.0"
 POLL_S = 0.5
 NAME_RETRY_S = 10
 FIND_EVERY_S = 30  # background auto-find interval
@@ -502,6 +503,22 @@ def current_strata_paths(lch: dict) -> dict:
     return {**lch, "command": fix(lch["command"]), "cwd": fix(lch.get("cwd")) or control}
 
 
+def can_run(lch: dict) -> bool:
+    lch = current_strata_paths(lch)
+    return not missing_files(lch["command"], lch.get("cwd")) and (not is_strata_launcher(lch) or bool(strata_control_dir()))
+
+
+def preferred_launcher(launchers: list[dict], url: str) -> dict | None:
+    """The launcher ▶ Start uses for a server address: the one marked default, else the first listed
+    (Strata comes first), skipping any whose files are missing."""
+    matches = [lch for lch in launchers if launcher_url(lch["command"]) == url]
+    runnable = [lch for lch in matches if can_run(lch)]
+    for lch in runnable:
+        if lch.get("default"):
+            return lch
+    return (runnable or matches or [None])[0]
+
+
 def safe_name(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "server"
 
@@ -518,13 +535,8 @@ class Launchers:
         self.active: dict[str, dict] = {}  # url -> the launcher last started there (names the row while it loads)
 
     def for_url(self, url: str) -> dict | None:
-        """The launcher Start uses for a server address: the first listed (Strata comes first) whose files exist."""
-        matches = [lch for lch in self.m.cfg["launchers"] if launcher_url(lch["command"]) == url]
-        for lch in matches:
-            lch = current_strata_paths(lch)
-            if not missing_files(lch["command"], lch.get("cwd")) and (not is_strata_launcher(lch) or strata_control_dir()):
-                return lch
-        return matches[0] if matches else None
+        lch = preferred_launcher(self.m.cfg["launchers"], url)
+        return current_strata_paths(lch) if lch else None
 
     def busy(self, url: str) -> str:
         return self.state.get(url, "")
@@ -540,7 +552,7 @@ class Launchers:
             return
         strata = [x for x in self.m.cfg["launchers"] if is_strata_launcher(x) and launcher_url(x["command"]) == url]
         preferred = self.for_url(url) or {}
-        if strata and not is_strata_launcher(lch) and preferred.get("name") == name:
+        if strata and not is_strata_launcher(lch) and preferred.get("name") == name and not preferred.get("default"):
             # ▶ Start prefers Strata, so it only gets here when Strata's launcher can't run: say why
             why = missing_files(current_strata_paths(strata[0])["command"], strata[0].get("cwd"))
             note = (f"Strata's launcher for {port_of(url)} can't run ({'file not found: ' + why[0] if why else 'Strata not found'}); "
@@ -1087,10 +1099,11 @@ CMD_COLORS = {"program": "#7aa2f7", "flag": "#e27ae0", "string": "#9ece6a", "var
 class LauncherDialog:
     """Add or edit one launcher: a name and the command line that starts the server."""
 
-    def __init__(self, parent: "ServersDialog", launcher: dict | None):
+    def __init__(self, parent: "ServersDialog", launcher: dict | None, port: str | None = None):
         self.parent = parent
         self.original = launcher
-        self.win = w = new_window(parent.m, "launcher")
+        self.port = port or (launcher_url(launcher["command"]) if launcher and launcher.get("command") else None)
+        self.win = w = new_window(parent.m, f"launcher for {port_of(self.port)}" if self.port else "launcher")
         lch = launcher or {"name": "", "command": "", "cwd": ""}
 
         tk.Label(w, text="Name", bg=BG, fg=DIM, font=FONT_SMALL).grid(row=0, column=0, sticky="w")
@@ -1180,7 +1193,13 @@ class LauncherDialog:
         c = self.command()
         if c:
             kind = "PowerShell script · " if is_script(c) else ""
-            self.info.config(text=f"{kind}Will serve {launcher_url(c)} · model {launcher_name(c)}", fg=DIM)
+            url = launcher_url(c)
+            moved = (f" · note: this serves {port_of(url)}, not {port_of(self.port)}, so it will be listed under "
+                     f"{port_of(url)}") if self.port and url != self.port else ""
+            self.info.config(text=f"{kind}Will serve {url} · model {launcher_name(c)}{moved}", fg=DIM)
+        elif self.port:
+            self.info.config(text=f"Paste the command line or script that starts the server on {port_of(self.port)} "
+                                  f"(--port {port_of(self.port).lstrip(':')}).", fg=DIM)
 
     def problem(self, c: str) -> str:
         """Why a command can't run as a launcher, or ""."""
@@ -1208,56 +1227,75 @@ class LauncherDialog:
         if why:
             self.info.config(text=f"✗ {why}", fg=RED)
             return
-        lch = {"name": self.name.get().strip() or launcher_name(c), "command": c, "cwd": self.cwd.get().strip()}
+        lch = {**(self.original or {}), "name": self.name.get().strip() or launcher_name(c), "command": c,
+               "cwd": self.cwd.get().strip()}
         self.parent.put_launcher(self.original, lch)
         self.win.destroy()
 
 
 class ServersDialog:
-    """Manage watched servers and launchers. Doesn't block the bar."""
+    """Each server port with the launchers that start it, in one list. Doesn't block the bar."""
 
     def __init__(self, meter: "Meter"):
         self.m = meter
         self.urls: list[str] = list(meter.cfg["servers"])
         self.launchers: list[dict] = [dict(lch) for lch in meter.cfg["launchers"]]
         self.labels: dict[str, str] = {}
+        self.items: dict[str, object] = {}  # tree item -> its port's url (str) or a launcher (dict)
         self.win = w = new_window(meter, "servers & launchers")
 
-        # --- servers
-        tk.Label(w, text="Servers", bg=BG, fg=FG, font=FONT).grid(row=0, column=0, sticky="w")
-        tk.Label(w, text="Running servers are found automatically; servers listed here are always shown.",
-                 bg=BG, fg=DIM, font=FONT_SMALL).grid(row=1, column=0, sticky="w")
-        self.slist = styled_listbox(w, 4)
-        self.slist.grid(row=2, column=0, sticky="we", pady=(6, 6))
+        tk.Label(w, text="Servers and launchers", bg=BG, fg=FG, font=FONT).grid(row=0, column=0, sticky="w")
+        tk.Label(w, text="Each port with the launchers that start it. ▶ Start on the bar runs the one marked ★; "
+                         "a port's other launchers get their own Start rows. Keep several to try different settings.",
+                 bg=BG, fg=DIM, font=FONT_SMALL, wraplength=640, justify="left").grid(row=1, column=0, sticky="w")
+
+        style = ttk.Style(w)
+        style.theme_use("clam")
+        style.configure("QT.Treeview", background=BAR_BG, fieldbackground=BAR_BG, foreground=FG, borderwidth=0,
+                        rowheight=24, font=FONT_DIM)
+        style.map("QT.Treeview", background=[("selected", SEP)], foreground=[("selected", FG)])
+        style.layout("QT.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+        box = tk.Frame(w, bg=SEP, padx=1, pady=1)
+        box.grid(row=2, column=0, sticky="we", pady=(8, 6))
+        self.tree = t = ttk.Treeview(box, style="QT.Treeview", columns=("info",), show="tree", height=11,
+                                     selectmode="browse")
+        t.column("#0", width=380, stretch=False)
+        t.column("info", width=280, stretch=True)
+        t.tag_configure("port", font=FONT)
+        t.tag_configure("default", foreground=GREEN)
+        t.tag_configure("dim", foreground=DIM)
+        t.tag_configure("bad", foreground=RED)
+        ys = tk.Scrollbar(box, orient="vertical", command=t.yview)
+        t.config(yscrollcommand=ys.set)
+        t.pack(side="left", fill="both", expand=True)
+        ys.pack(side="right", fill="y")
+        t.bind("<Double-1>", lambda _e: self.edit() if self.selected_launcher() else None)
+        t.bind("<Delete>", lambda _e: self.remove())
+
         r = tk.Frame(w, bg=BG)
         r.grid(row=3, column=0, sticky="we")
-        styled_button(r, "Auto-find", self.auto_find, primary=True).pack(side="left")
-        styled_button(r, "Test", self.test).pack(side="left", padx=(6, 0))
-        styled_button(r, "Remove", self.remove_server).pack(side="left", padx=(6, 0))
+        styled_button(r, "Add launcher…", self.add_launcher, primary=True).pack(side="left")
+        styled_button(r, "Copy from running server", self.copy_running).pack(side="left", padx=(6, 0))
+        styled_button(r, "Edit…", self.edit).pack(side="left", padx=(6, 0))
+        styled_button(r, "Duplicate", self.duplicate).pack(side="left", padx=(6, 0))
+        styled_button(r, "★ Use for Start", self.make_default).pack(side="left", padx=(6, 0))
+        styled_button(r, "Remove", self.remove).pack(side="left", padx=(6, 0))
+
+        r2 = tk.Frame(w, bg=BG)
+        r2.grid(row=4, column=0, sticky="we", pady=(8, 0))
+        styled_button(r2, "Auto-find", self.auto_find).pack(side="left")
+        styled_button(r2, "Test", self.test).pack(side="left", padx=(6, 0))
         self.var = tk.StringVar()
-        e = styled_entry(r, self.var)
+        e = styled_entry(r2, self.var)
         e.pack(side="left", padx=(16, 0), fill="x", expand=True, ipady=3)
         e.bind("<Return>", lambda _e: self.add_server())
-        styled_button(r, "Add URL", self.add_server).pack(side="left", padx=(6, 0))
+        styled_button(r2, "Add server URL", self.add_server).pack(side="left", padx=(6, 0))
 
-        # --- launchers
-        tk.Label(w, text="Launchers", bg=BG, fg=FG, font=FONT).grid(row=4, column=0, sticky="w", pady=(16, 0))
-        tk.Label(w, text="Commands that start a server. Each gets ▶ Start / ■ Stop on the bar and in the tray menu.",
-                 bg=BG, fg=DIM, font=FONT_SMALL).grid(row=5, column=0, sticky="w")
-        self.llist = styled_listbox(w, 3)
-        self.llist.grid(row=6, column=0, sticky="we", pady=(6, 6))
-        r2 = tk.Frame(w, bg=BG)
-        r2.grid(row=7, column=0, sticky="we")
-        styled_button(r2, "Copy from running server", self.copy_running, primary=True).pack(side="left")
-        styled_button(r2, "Add…", lambda: LauncherDialog(self, None)).pack(side="left", padx=(6, 0))
-        styled_button(r2, "Edit…", self.edit_launcher).pack(side="left", padx=(6, 0))
-        styled_button(r2, "Remove", self.remove_launcher).pack(side="left", padx=(6, 0))
-
-        self.status = tk.Label(w, text="", bg=BG, fg=DIM, font=FONT_SMALL, anchor="w", justify="left", wraplength=520)
-        self.status.grid(row=8, column=0, sticky="we", pady=(12, 10))
+        self.status = tk.Label(w, text="", bg=BG, fg=DIM, font=FONT_SMALL, anchor="w", justify="left", wraplength=640)
+        self.status.grid(row=5, column=0, sticky="we", pady=(12, 10))
 
         bottom = tk.Frame(w, bg=BG)
-        bottom.grid(row=9, column=0, sticky="we")
+        bottom.grid(row=6, column=0, sticky="we")
         self.auto_var = tk.BooleanVar(value=bool(meter.cfg["auto_find"]))
         tk.Checkbutton(
             bottom, text="Find running servers automatically", variable=self.auto_var, bg=BG, fg=DIM,
@@ -1270,71 +1308,93 @@ class ServersDialog:
         for p in meter.pollers.values():
             s = p.snapshot()
             if s["up"]:
-                self.labels[s["url"]] = f"{s['name'] or 'llama-server'} · ctx {fmt_k(s['ctx'])}"
+                self.labels[s["url"]] = f"running · {s['name'] or 'llama-server'} · ctx {fmt_k(s['ctx'])}"
         self.render()
         show_window(w)
 
     def alive(self) -> bool:
         return window_alive(self.win)
 
-    def server_rows(self) -> list[str]:
-        """Pinned servers first, then running ones that were found automatically."""
-        extra = [u for u in self.m.row_order() if u not in self.urls]
-        return self.urls + extra
+    def ports(self) -> list[str]:
+        """Every port to list: pinned, with a launcher, or found running; in port order."""
+        urls = self.urls + [launcher_url(lch["command"]) for lch in self.launchers]
+        urls += [u for u in self.m.found if self.labels.get(u)]
+        urls = list(dict.fromkeys(urls))
+        num = lambda u: int(port_of(u).lstrip(":")) if port_of(u).lstrip(":").isdigit() else 0  # noqa: E731
+        return sorted(urls, key=lambda u: (num(u), u))
 
-    def render(self) -> None:
-        self.slist.delete(0, "end")
-        for u in self.server_rows():
-            pinned = "" if u in self.urls else "  (found)"
-            extra = self.labels.get(u, "offline")
-            self.slist.insert("end", f"{u}   {extra}{pinned}")
-        self.llist.delete(0, "end")
-        for lch in self.launchers:
-            self.llist.insert("end", f"{lch.get('name') or launcher_name(lch['command'])}   →  "
-                                     f"{port_of(launcher_url(lch['command']))}")
-        if not self.launchers:
-            self.llist.insert("end", "(none: start your server once, then use Copy from running server)")
+    def render(self, select: object = None) -> None:
+        t = self.tree
+        keep = self.selected() if select is None else select
+        t.delete(*t.get_children())
+        self.items.clear()
+        for url in self.ports():
+            lchs = [lch for lch in self.launchers if launcher_url(lch["command"]) == url]
+            how = "" if url in self.urls else "" if lchs else "  · found running"
+            port = t.insert("", "end", text=f"{port_of(url)}   {url.split('://')[-1]}",
+                            values=(self.labels.get(url, "offline") + how,), open=True, tags=("port",))
+            self.items[port] = url
+            pref = preferred_launcher(self.launchers, url)
+            for lch in lchs:
+                kind = "Strata" if is_strata_launcher(lch) else "PowerShell script" if is_script(lch["command"]) \
+                    else "command line"
+                if not can_run(lch):
+                    missing = missing_files(current_strata_paths(lch)["command"], lch.get("cwd"))
+                    info, tags = (f"file not found: {os.path.basename(missing[0])}" if missing
+                                  else "Strata not found"), ("bad",)
+                elif lch is pref:
+                    info, tags = f"▶ Start runs this · {kind}", ("default",)
+                else:
+                    info, tags = f"own Start row · {kind}", ()
+                star = "★ " if lch is pref else "    "
+                item = t.insert(port, "end", text=f"{star}{lch.get('name') or launcher_name(lch['command'])}",
+                                values=(info,), tags=tags)
+                self.items[item] = lch
+            if not lchs:
+                item = t.insert(port, "end", text="    no launcher yet", values=("Add launcher… or Copy from running server",),
+                                tags=("dim",))
+                self.items[item] = url
+        if not self.items:
+            self.say("Nothing yet: start your server once and press Auto-find, or Add launcher… with its command.")
+        for item, obj in self.items.items():
+            if keep is not None and (obj is keep or (isinstance(keep, str) and obj == keep and t.parent(item) == "")):
+                t.selection_set(item)
+                t.see(item)
+                break
 
     def say(self, text: str) -> None:
         if self.alive():
             color = GREEN if text.startswith("✓") else RED if text.startswith("✗") else DIM
             self.status.config(text=text, fg=color)
 
-    def selected_server(self) -> str | None:
-        sel = self.slist.curselection()
-        rows = self.server_rows()
-        return rows[sel[0]] if sel and sel[0] < len(rows) else None
+    def selected(self) -> object:
+        sel = self.tree.selection()
+        return self.items.get(sel[0]) if sel else None
+
+    def selected_url(self) -> str | None:
+        obj = self.selected()
+        return launcher_url(obj["command"]) if isinstance(obj, dict) else obj
 
     def selected_launcher(self) -> dict | None:
-        sel = self.llist.curselection()
-        return self.launchers[sel[0]] if sel and sel[0] < len(self.launchers) else None
+        obj = self.selected()
+        return obj if isinstance(obj, dict) else None
 
+    # ports ---------------------------------------------------------------
     def add_server(self) -> None:
         url = normalize_url(self.var.get())
         if not url:
-            self.say("✗ Type a URL, e.g. http://127.0.0.1:8080")
+            self.say("✗ Type a URL, e.g. http://127.0.0.1:8082")
             return
         if url not in self.urls:
             self.urls.append(url)
         self.var.set("")
-        self.render()
+        self.render(select=url)
         self.test(url)
 
-    def remove_server(self) -> None:
-        url = self.selected_server()
-        if not url:
-            self.say("Select a server first.")
-        elif url in self.urls:
-            self.urls.remove(url)
-            self.render()
-            self.say(f"Removed {url}. (A running server is still found automatically while it runs.)")
-        else:
-            self.say("That server was found automatically; it disappears from the list when it stops.")
-
     def test(self, url: str | None = None) -> None:
-        url = url or self.selected_server()
+        url = url or self.selected_url()
         if not url:
-            self.say("Select a server first.")
+            self.say("Select a port first.")
             return
         self.say(f"Checking {url}…")
 
@@ -1343,7 +1403,7 @@ class ServersDialog:
 
             def done():
                 if self.alive():
-                    self.labels[url] = verdict[2:] if verdict.startswith("✓") else "offline"
+                    self.labels[url] = ("running · " + verdict[2:]) if verdict.startswith("✓") else "offline"
                     self.render()
                     self.say(f"{verdict}  ({url})")
 
@@ -1352,7 +1412,7 @@ class ServersDialog:
         threading.Thread(target=work, daemon=True).start()
 
     def auto_find(self) -> None:
-        self.say("Looking for llama-servers on this computer…")
+        self.say("Looking for servers on this computer…")
 
         def work():
             found = find_servers()
@@ -1362,10 +1422,10 @@ class ServersDialog:
                     return
                 self.m.add_found(found)
                 if not found:
-                    self.say("✗ No llama-server is running. Is it started, with /slots enabled?")
+                    self.say("✗ No server is running. Is it started (llama-server needs /slots enabled)?")
                     return
                 for r in found:
-                    self.labels[r["url"]] = f"{r['name'] or 'llama-server'} · ctx {fmt_k(r['ctx'])}"
+                    self.labels[r["url"]] = f"running · {r['name'] or 'llama-server'} · ctx {fmt_k(r['ctx'])}"
                 self.render()
                 names = ", ".join(f"{port_of(r['url'])} {r['name']}".strip() for r in found)
                 self.say(f"✓ Found {len(found)}: {names}")
@@ -1374,12 +1434,16 @@ class ServersDialog:
 
         threading.Thread(target=work, daemon=True).start()
 
+    # launchers -----------------------------------------------------------
+    def add_launcher(self) -> None:
+        LauncherDialog(self, None, port=self.selected_url())
+
     def copy_running(self) -> None:
-        url = self.selected_server()
-        candidates = [url] if url else [u for u in self.server_rows() if self.labels.get(u, "offline") != "offline"]
+        url = self.selected_url()
+        candidates = [url] if url else [u for u in self.ports() if self.labels.get(u, "offline") != "offline"]
         local = [u for u in candidates if is_local(u)]
         if not local:
-            self.say("✗ Start the server the way you normally do, then select it under Servers and try again.")
+            self.say("✗ Start the server the way you normally do, then select its port and try again.")
             return
         url = local[0]
         self.say(f"Reading the command line of the server on {port_of(url)}…")
@@ -1392,37 +1456,97 @@ class ServersDialog:
                 if not self.alive():
                     return
                 if not cmd:
-                    self.say(f"✗ Couldn't read the command line of the server on {port_of(url)}.")
+                    self.say(f"✗ Nothing is running on {port_of(url)}, or its command line couldn't be read.")
                     return
-                LauncherDialog(self, {"name": launcher_name(cmd), "command": cmd, "cwd": ""})
+                LauncherDialog(self, {"name": launcher_name(cmd), "command": cmd, "cwd": ""}, port=url)
                 self.say(f"✓ Copied from the server on {port_of(url)}. Check it and press Save.")
 
             self.m.commands.put(done)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def edit_launcher(self) -> None:
+    def edit(self) -> None:
         lch = self.selected_launcher()
         if lch:
             LauncherDialog(self, lch)
         else:
-            self.say("Select a launcher first.")
+            self.say("Select a launcher (the lines under a port) first.")
 
-    def remove_launcher(self) -> None:
+    def unique_name(self, name: str, url: str, skip: dict | None = None) -> str:
+        """Launcher names must differ per port: the bar's rows and the start logs are named after them."""
+        taken = {lch.get("name") for lch in self.launchers
+                 if lch is not skip and launcher_url(lch["command"]) == url}
+        if name not in taken:
+            return name
+        base = re.sub(r" \(\d+\)$", "", name)
+        n = 2
+        while f"{base} ({n})" in taken:
+            n += 1
+        return f"{base} ({n})"
+
+    def duplicate(self) -> None:
         lch = self.selected_launcher()
-        if lch:
-            self.launchers.remove(lch)
-            self.render()
+        if not lch:
+            self.say("Select a launcher to copy first.")
+            return
+        url = launcher_url(lch["command"])
+        copy = {k: v for k, v in lch.items() if k != "default"}
+        copy["name"] = self.unique_name(lch.get("name") or launcher_name(lch["command"]), url)
+        self.launchers.insert(self.launchers.index(lch) + 1, copy)
+        self.render(select=copy)
+        self.say(f"✓ Copied as “{copy['name']}”. Edit it to try different settings; it gets its own Start row.")
+        LauncherDialog(self, copy)
+
+    def make_default(self) -> None:
+        lch = self.selected_launcher()
+        if not lch:
+            self.say("Select the launcher ▶ Start should run.")
+            return
+        url = launcher_url(lch["command"])
+        if not can_run(lch):
+            self.say("✗ That launcher can't run (a file it needs is missing). Fix it with Edit… first.")
+            return
+        for other in self.launchers:
+            if launcher_url(other["command"]) == url:
+                other.pop("default", None)
+        lch["default"] = True
+        self.render(select=lch)
+        self.say(f"✓ ▶ Start on {port_of(url)} now runs “{lch.get('name')}”. Press Save to apply.")
+
+    def remove(self) -> None:
+        obj = self.selected()
+        if obj is None:
+            self.say("Select a port or launcher first.")
+        elif isinstance(obj, dict):
+            self.launchers.remove(obj)
+            self.render(select=launcher_url(obj["command"]))
+            self.say(f"Removed “{obj.get('name')}”. Press Cancel to keep it.")
         else:
-            self.say("Select a launcher first.")
+            own = [lch for lch in self.launchers if launcher_url(lch["command"]) == obj]
+            if obj not in self.urls and not own:
+                self.say("That server was found running; it leaves the list when it stops.")
+                return
+            if obj in self.urls:
+                self.urls.remove(obj)
+            for lch in own:
+                self.launchers.remove(lch)
+            self.render()
+            extra = f" and its {len(own)} launcher{'s' if len(own) != 1 else ''}" if own else ""
+            self.say(f"Removed {port_of(obj)}{extra}. Press Cancel to undo. "
+                     f"(A server that's running is still found while it runs.)")
 
     def put_launcher(self, original: dict | None, lch: dict) -> None:
-        if original in self.launchers:
-            self.launchers[self.launchers.index(original)] = lch
+        url = launcher_url(lch["command"])
+        if lch.get("default"):
+            if original is None or launcher_url(original["command"]) != url:
+                lch.pop("default")  # it moved to another port: don't take over that port's ▶ Start
+        lch["name"] = self.unique_name(lch["name"], url, skip=original)
+        if original is not None and any(x is original for x in self.launchers):
+            self.launchers[[i for i, x in enumerate(self.launchers) if x is original][0]] = lch
         else:
             self.launchers.append(lch)
         if self.alive():
-            self.render()
+            self.render(select=lch)
             self.say("✓ Launcher saved here. Press Save to apply.")
 
     def save(self) -> None:
