@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.8.0"
+VERSION = "1.8.1"
 POLL_S = 0.5
 NAME_RETRY_S = 10
 FIND_EVERY_S = 30  # background auto-find interval
@@ -1971,6 +1971,10 @@ class Row:
                 self.m.launchers.start(lch)
         elif self._action == "load":
             self.m.launchers.strata(self.url, "load")
+        elif self._action == "switch":
+            lch = self.m.launchers.for_url(self.url)
+            if lch:
+                self.m.launchers.restart(self.url, lch)
         return "break"  # don't start a drag
 
     def set_button(self, action: str | None, text: str, color: str) -> None:
@@ -1991,6 +1995,12 @@ class Row:
 
     def update(self, s: dict, launcher: dict | None, state: str, started_at: float | None, failed: str = "") -> None:
         run = self.m.running_launcher(self.url, s) if s["up"] else launcher
+        strata = s["kind"] == "strata"
+        # an unloaded Strata server whose launcher isn't the port's ★ one: ▶ Start ends it and starts the ★ launcher
+        switch = (strata and s["up"] and not s["loaded"] and not state and launcher and is_local(self.url)
+                  and (run or {}).get("name") != launcher.get("name"))
+        if switch:
+            run = launcher
         self.target = run
         if run:
             self.full_name, shown = run.get("name") or launcher_name(run["command"]), self.m.launcher_label(run)
@@ -2000,12 +2010,13 @@ class Row:
         self.name.config(text=f"{shown} {port_of(self.url)}")
         self.bar.delete("all")
 
-        strata = s["kind"] == "strata"
         # start / stop button
-        if state in ("starting", "loading"):
+        if switch:
+            self.set_button("switch", "▶ Start", GREEN)
+        elif state in ("starting", "loading", "restarting"):
             secs = int(time.monotonic() - (started_at or time.monotonic()))
             self.set_button(None, f"… {secs}s", YELLOW)
-        elif state in ("stopping", "unloading", "restarting"):
+        elif state in ("stopping", "unloading"):
             self.set_button(None, "…", YELLOW)
         elif strata and s["up"] and not s["loaded"]:
             self.set_button("load", "▶ Load", GREEN)
@@ -2020,9 +2031,15 @@ class Row:
         else:
             self.set_button(None, "", DIM)
 
+        if state == "restarting":
+            self.dot.config(fg=YELLOW)
+            self.speed.config(text="restarting…", fg=DIM)
+            for w in (self.total, self.pp, self.ctx):
+                w.config(text="")
+            return
         if s["up"] and strata and not s["loaded"]:
             self.dot.config(fg=YELLOW if state == "loading" else DIM)
-            self.speed.config(text="loading…" if state == "loading" else "unloaded", fg=DIM)
+            self.speed.config(text="loading…" if state == "loading" else "stopped" if switch else "unloaded", fg=DIM)
             for w in (self.total, self.pp, self.ctx):
                 w.config(text="")
             return
@@ -2246,6 +2263,14 @@ class Meter:
             name = self.display_name(url)
             if state:
                 out.append((f"{name}: {state}…", lambda: None, False))
+            elif up and is_local(url) and lch and (self.running_launcher(url, snap) or {}).get("name") != lch.get("name"):
+                out.append((f"Switch to {self.launcher_label(lch)}", lambda u=url, lc=lch: self.launchers.restart(u, lc), True))
+                if snap["kind"] == "strata" and snap["loaded"]:
+                    out.append((f"Unload {name}", lambda u=url: self.launchers.strata(u, "unload"), True))
+                elif snap["kind"] == "strata":
+                    out.append((f"Load {name} instead", lambda u=url: self.launchers.strata(u, "load"), True))
+                elif snap["kind"] != "strata":
+                    out.append((f"Stop {name}", lambda u=url: self.launchers.stop(u), True))
             elif up and snap["kind"] == "strata":
                 run = self.running_launcher(url, snap)
                 if run and is_local(url):
