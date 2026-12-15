@@ -2403,7 +2403,7 @@ class ServersDialog:
 
         tk.Label(w, text="Servers and launchers", bg=BG, fg=FG, font=FONT).grid(row=0, column=0, sticky="w")
         tk.Label(w, text="Each port, with the launchers that start it. The bar shows the one marked ★; "
-                         "start the others from the bar's right-click menu.",
+                         "to run another, mark it ★ (Use for Start), then ▶ or ↻ on the bar.",
                  bg=BG, fg=DIM, font=FONT_SMALL, justify="left").grid(row=1, column=0, sticky="w")
 
         style = ttk.Style(w)
@@ -2507,9 +2507,9 @@ class ServersDialog:
                 if why:
                     info, tags = why, ("bad",)
                 elif lch is pref:
-                    info = "▶ Start runs this"
+                    info = "▶ / ↻ run this"
                 else:
-                    info, tags = "in the right-click menu", ("dim",)
+                    info, tags = "★ it to run it", ("dim",)
                 name = lch.get("name") or launcher_name(lch["command"])
                 item = t.insert(port, "end", text=f"{'★' if lch is pref else '  '}  {name}",
                                 values=(lch.get("short") or "", kind, info), tags=tags)
@@ -2786,7 +2786,15 @@ class Row:
         self.sep = tk.Label(f, text="|", bg=BG, fg=SEP, font=FONT_DIM)
         self.ctx = tk.Label(f, text="-- / --", bg=BG, fg=DIM, font=FONT_DIM)
         self.bar = tk.Canvas(f, width=BAR_W, height=BAR_H, bg=BG, highlightthickness=0)
-        self.btn = tk.Label(f, text="", bg=BG, fg=DIM, font=FONT_DIM, cursor="hand2", width=9, anchor="w")
+        self.btn = tk.Label(f, text="", bg=BG, fg=DIM, font=FONT_DIM, cursor="hand2", width=6, anchor="w")
+        self.re = tk.Label(f, text="", bg=BG, fg=DIM, font=FONT_DIM, cursor="hand2")
+        self.re.bind("<Button-1>", self.restart_click)
+        self.re.bind("<Enter>", lambda _e: self.re.config(fg=FG) if self._restart else None)
+        self.re.bind("<Leave>", lambda _e: self.re.config(fg=self._re_fg))
+        self._restart: dict | None = None  # the launcher ↻ restarts
+        self._re_fg = DIM
+        self._re_armed_until = 0.0
+        self._re_needs_arm = False
         self.btn.bind("<Button-1>", self.click)
         self.btn.bind("<Enter>", lambda _e: self.btn.config(fg=FG))
         self.btn.bind("<Leave>", lambda _e: self.btn.config(fg=self._btn_fg))
@@ -2795,18 +2803,31 @@ class Row:
         self._armed_until = 0.0
         self.full_name = ""  # the name before the user's short name, for right-click -> Short name
         self.target: dict | None = None  # the launcher this row shows (whose short name right-click sets), if known
-        self.widgets = [self.dot, self.name, self.speed, self.total, self.pp, self.sep, self.ctx, self.bar, self.btn]
+        self.widgets = [self.dot, self.name, self.speed, self.total, self.pp, self.sep, self.ctx, self.bar, self.btn, self.re]
 
     def layout(self, row: int, compact: bool) -> None:
+        self._compact = compact
+        self._stats_shown = True
         for w in self.widgets:
             w.grid_forget()
-        cells = [(self.dot, "w"), (self.name, "w"), (self.speed, "e"), (self.total, "w"),
+        cells = [(self.dot, "w"), (self.name, "w"), (self.speed, "e"), (self.re, "w"), (self.total, "w"),
                  None if compact else (self.pp, "w"), (self.sep, "w"), (self.ctx, "e"), (self.bar, "w"), (self.btn, "w")]
         for col, cell in enumerate(cells):
             if cell:
                 w, sticky = cell
                 pad = (2, 4) if w is self.bar else (0, 6)
                 w.grid(row=row, column=col, sticky=sticky, padx=pad, pady=1)
+
+    def stats(self, show: bool) -> None:
+        """The token, context and bar columns: hidden on a row that isn't serving, so it takes no room."""
+        if show == getattr(self, "_stats_shown", True):
+            return
+        self._stats_shown = show
+        for w in (self.total, self.pp, self.sep, self.ctx, self.bar):
+            if not show:
+                w.grid_remove()
+            elif not (w is self.pp and getattr(self, "_compact", False)):
+                w.grid()
 
     def destroy(self) -> None:
         for w in self.widgets:
@@ -2832,6 +2853,17 @@ class Row:
                 self.m.launchers.restart(self.url, lch)
         return "break"  # don't start a drag
 
+    def restart_click(self, _e=None) -> str:
+        """↻: restarts the server with its launcher. A loaded model is in use, so that takes a second click."""
+        if not self._restart:
+            return "break"
+        if self._re_needs_arm and time.monotonic() >= self._re_armed_until:
+            self._re_armed_until = time.monotonic() + 3
+            return "break"
+        self._re_armed_until = 0
+        self.m.launchers.restart(self.url, self._restart)
+        return "break"
+
     def set_button(self, action: str | None, text: str, color: str) -> None:
         self._action, self._btn_fg = action, color
         self.btn.config(text=text, fg=color, cursor="hand2" if action else "")
@@ -2855,36 +2887,46 @@ class Row:
 
         # start / stop button
         if switch:
-            self.set_button("switch", "▶ Start", GREEN)
+            self.set_button("switch", "▶", GREEN)
         elif state in ("starting", "loading", "restarting"):
             secs = int(time.monotonic() - (started_at or time.monotonic()))
             self.set_button(None, f"… {secs}s", YELLOW)
         elif state in ("stopping", "unloading"):
             self.set_button(None, "…", YELLOW)
         elif strata and s["up"] and not s["loaded"]:
-            self.set_button("load", "▶ Load", GREEN)
+            self.set_button("load", "▶", GREEN)
         elif strata and s["up"]:
             armed = time.monotonic() < self._armed_until
-            self.set_button("stop", "Unload?" if armed else "■ Unload", RED if armed else DIM)
+            self.set_button("stop", "■?" if armed else "■", RED if armed else DIM)
         elif s["up"] and is_local(self.url):
             armed = time.monotonic() < self._armed_until
-            self.set_button("stop", "Stop?" if armed else "■ Stop", RED if armed else DIM)
+            self.set_button("stop", "■?" if armed else "■", RED if armed else DIM)
         elif not s["up"] and launcher:
-            self.set_button("start", "▶ Start", GREEN)
+            self.set_button("start", "▶", GREEN)
         else:
             self.set_button(None, "", DIM)
+
+        # ↻ restart: a running local server (loaded or not), started again with the port's ★ launcher
+        self._restart = (launcher or run) if s["up"] and is_local(self.url) and not state else None
+        self._re_needs_arm = bool(s["loaded"] or not strata)
+        armed = time.monotonic() < self._re_armed_until
+        self._re_fg = RED if armed else DIM
+        self.re.config(text=("↻?" if armed else "↻") if self._restart else "", fg=self._re_fg,
+                       cursor="hand2" if self._restart else "")
 
         if state == "restarting":
             self.dot.config(fg=YELLOW)
             self.speed.config(text="restarting…", fg=DIM)
             for w in (self.total, self.pp, self.ctx):
                 w.config(text="")
+            self.stats(False)
             return
         if s["up"] and strata and not s["loaded"]:
             self.dot.config(fg=YELLOW if state == "loading" else DIM)
             self.speed.config(text="loading…" if state == "loading" else "stopped" if switch else "unloaded", fg=DIM)
             for w in (self.total, self.pp, self.ctx):
                 w.config(text="")
+            self.stats(False)
             return
         if not s["up"]:
             if failed and not state:
@@ -2893,13 +2935,16 @@ class Row:
                 self.speed.config(text=f"didn't start: {why}", fg=RED)
                 for w in (self.total, self.pp, self.ctx):
                     w.config(text="")
+                self.stats(False)
                 return
             self.dot.config(fg=YELLOW if state == "starting" else DIM if launcher else RED)
             self.speed.config(text="loading…" if state == "starting" else "stopped" if launcher else "offline",
                               fg=DIM)
             for w in (self.total, self.pp, self.ctx):
                 w.config(text="")
+            self.stats(False)
             return
+        self.stats(True)
         live = FG if s["busy"] else DIM
         self.dot.config(fg=GREEN if s["busy"] else DIM)
         self.speed.config(text=f"{s['out_rate']:.1f} tok/s" if s["out_rate"] else "-- tok/s", fg=live)
@@ -2980,7 +3025,7 @@ class Meter:
                 self.pollers[url] = Poller(url, self.cfg["total_resets"]).start()
                 row = Row(self, url)
                 for w in row.widgets:
-                    if w is not row.btn:
+                    if w not in (row.btn, row.re):
                         self.bind_bar(w)
                 self.row_widgets[url] = row
         self._order = urls
@@ -3134,25 +3179,6 @@ class Meter:
     def popup(self, e) -> str:
         m = self.menu
         m.delete(0, "end")
-        for label, fn, enabled in self.server_actions():
-            m.add_command(label=label, command=fn, state="normal" if enabled else "disabled")
-        shown = set()
-        for lch in self.cfg["launchers"]:
-            url = launcher_url(lch["command"])
-            p = self.pollers.get(url)
-            if (p and p.snapshot()["up"]) or self.launchers.busy(url):
-                continue
-            preferred = self.launchers.for_url(url) or lch
-            if url in self._order and lch.get("name") == preferred.get("name"):
-                continue  # its row's ▶ Start runs this one
-            key = (url, lch.get("name"))
-            if key in shown:
-                continue
-            shown.add(key)
-            m.add_command(label=f"Start {self.launcher_label(lch)} ({port_of(url)})",
-                          command=lambda lc=lch: self.launchers.start(lc))
-        if m.index("end") is not None:
-            m.add_separator()
         row = self.row_at(e.widget)
         if row and row.full_name:
             m.add_command(label=f"Short name for {row.full_name}…",
