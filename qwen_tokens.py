@@ -33,9 +33,11 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+from engines import Catalog, Engine, LlamaServer, Option, StrataEngine, engine_for, strata_engine_exe
+
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.9.0"
+VERSION = "1.10.0"
 POLL_S = 0.5
 NAME_RETRY_S = 10
 FIND_EVERY_S = 30  # background auto-find interval
@@ -50,6 +52,7 @@ COMMON_PORTS = [*range(8000, 8100), *range(5000, 5011), 1234, 3000, 7860, 9000, 
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), APP_ID)
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 LOG_DIR = os.path.join(CONFIG_DIR, "logs")
+Engine.cache_dir = os.path.join(CONFIG_DIR, "engine-options")  # each engine's settings, read once per version
 APP_LOG = os.path.join(LOG_DIR, "qwentokens.log")
 log = logging.getLogger(APP_ID)
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -1483,8 +1486,386 @@ def replace_text(t: tk.Text, text: str) -> None:
     t.config(autoseparators=True)
 
 
+# --------------------------------------------------------------------------- launch commands as settings
+
+def unquote(token: str) -> str:
+    return token[1:-1] if len(token) > 1 and token[0] == token[-1] == '"' and '"' not in token[1:-1] else token
+
+
+def quote_token(value: str) -> str:
+    """A value as a command-line token: quoted when it has spaces or characters PowerShell reads itself."""
+    if value.startswith("$") or (len(value) > 1 and value[0] == value[-1] == '"') or '"' in value:
+        return value
+    return f'"{value}"' if not value or re.search(r"[\s,;(){}@#&|<>`']", value) else value
+
+
+def split_launch(command: str) -> dict | None:
+    """A launcher's command as {preamble, program, groups: [[option, value tokens...]], postamble, script}: a
+    script's lines before and after its & command stay as they are. None if it isn't program-then-options."""
+    script = is_script(command)
+    pre, post, body = "", "", command
+    if script:
+        lines = command.split("\n")
+        start = next((i for i, ln in enumerate(lines) if ln.strip().startswith("&")), None)
+        if start is None:
+            return None
+        end = start
+        while end < len(lines) - 1 and lines[end].rstrip().endswith("`"):
+            end += 1
+        pre, body, post = "\n".join(lines[:start]), "\n".join(lines[start:end + 1]), "\n".join(lines[end + 1:])
+    tokens = split_command(parse_command(body))
+    if not tokens:
+        return None
+    groups: list[list[str]] = []
+    for t in tokens[1:]:
+        if is_flag(t):
+            groups.append(t.split("=", 1) if t.startswith("--") and "=" in t else [t])
+        elif groups:
+            groups[-1].append(t)
+        else:
+            return None  # a value before any option: not something the settings form can show
+    return {"preamble": pre, "program": tokens[0], "groups": groups, "postamble": post, "script": script}
+
+
+def join_launch(parts: dict, program: str, groups: list[list[str]]) -> str:
+    if not parts.get("script"):
+        return " ".join([program] + [t for g in groups for t in g])
+    body = " `\n".join([f"& {program}"] + ["  " + " ".join(g) for g in groups])
+    pre, post = parts.get("preamble") or "", parts.get("postamble") or ""
+    return (pre + "\n" if pre else "") + body + ("\n" + post if post else "")
+
+
+def setup_dark_ttk(w) -> None:
+    style = ttk.Style(w)
+    style.theme_use("clam")
+    style.configure("QT.TCombobox", fieldbackground=BAR_BG, background=BAR_BG, foreground=FG, arrowcolor=FG,
+                    bordercolor=SEP, lightcolor=BAR_BG, darkcolor=BAR_BG, insertcolor=FG, padding=(6, 3))
+    style.map("QT.TCombobox", fieldbackground=[("readonly", BAR_BG)], foreground=[("readonly", FG)],
+              selectbackground=[("readonly", BAR_BG)], selectforeground=[("readonly", FG)],
+              bordercolor=[("focus", GREEN)])
+    w.option_add("*TCombobox*Listbox.background", BAR_BG)
+    w.option_add("*TCombobox*Listbox.foreground", FG)
+    w.option_add("*TCombobox*Listbox.selectBackground", SEP)
+    w.option_add("*TCombobox*Listbox.selectForeground", FG)
+    w.option_add("*TCombobox*Listbox.font", FONT_DIM)
+
+
+class ParamEditor(tk.Frame):
+    """An engine's settings as a form, one per row: the option, its value (a box, a tick, a list or a file) and ✕.
+    Only the engine's real options can be added, and each value is checked against what the option takes."""
+
+    def __init__(self, parent, engine_label: str, height: int = 380, width: int = 720, quote=None, expand=None):
+        super().__init__(parent, bg=BG)
+        self.engine_label = engine_label
+        self.catalog: Catalog | None = None
+        self.read_error = ""
+        self.rows: list[dict] = []
+        self.history: list[list[tuple]] = []
+        self.quote = quote or (lambda v: v)
+        self.expand = expand or (lambda v: v)
+        setup_dark_ttk(self.winfo_toplevel())
+
+        outer = tk.Frame(self, bg=BAR_BG, highlightthickness=1, highlightbackground=SEP)
+        outer.pack(fill="both", expand=True)
+        self.canvas = c = tk.Canvas(outer, bg=BAR_BG, highlightthickness=0, height=height, width=width)
+        ys = tk.Scrollbar(outer, orient="vertical", command=c.yview)
+        c.config(yscrollcommand=ys.set)
+        c.pack(side="left", fill="both", expand=True)
+        ys.pack(side="right", fill="y")
+        self.form = tk.Frame(c, bg=BAR_BG, padx=8, pady=6)
+        self.form_id = c.create_window(0, 0, window=self.form, anchor="nw")
+        self.form.bind("<Configure>", lambda _e: c.config(scrollregion=c.bbox("all")))
+        c.bind("<Configure>", lambda e: c.itemconfigure(self.form_id, width=e.width))
+        self.form.columnconfigure(1, weight=1)
+        self.winfo_toplevel().bind("<MouseWheel>", self._wheel, add="+")
+
+        add = tk.Frame(self, bg=BG)
+        add.pack(fill="x", pady=(8, 0))
+        tk.Label(add, text="Add a setting", bg=BG, fg=DIM, font=FONT_SMALL).pack(side="left")
+        self.add_var = tk.StringVar()
+        self.add_box = ttk.Combobox(add, textvariable=self.add_var, style="QT.TCombobox", font=FONT_DIM, width=34,
+                                    height=16)
+        self.add_box.pack(side="left", padx=(8, 0))
+        self.add_box.bind("<KeyRelease>", self._filter)
+        self.add_box.bind("<<ComboboxSelected>>", lambda _e: self._describe(self.add_var.get().strip()))
+        self.add_box.bind("<Return>", lambda _e: self.add())
+        styled_button(add, "Add", self.add).pack(side="left", padx=(6, 0))
+        self.count = tk.Label(add, text="", bg=BG, fg=DIM, font=FONT_SMALL)
+        self.count.pack(side="right")
+        self.help = tk.Label(self, text="", bg=BG, fg=DIM, font=FONT_SMALL, anchor="w", justify="left",
+                             wraplength=width)
+        self.help.pack(fill="x", pady=(6, 0))
+
+    # ---- data in and out ----
+
+    def set_catalog(self, catalog: "Catalog | None", error: str = "") -> None:
+        self.collect()
+        self.catalog, self.read_error = catalog, error
+        names = catalog.names() if catalog else []
+        self.add_box.config(values=names)
+        self.count.config(text=f"{len(names)} settings read from the {self.engine_label}" if catalog else
+                          (error or f"couldn't read the {self.engine_label}'s settings"),
+                          fg=DIM if catalog else YELLOW)
+        self.render()
+
+    def set_groups(self, groups: list[list[str]], raw: bool = True) -> None:
+        """Rows from [option, value tokens...] groups. raw: the tokens are as written in a command line (quoted)."""
+        self.rows = []
+        for g in groups:
+            shown = " ".join(unquote(t) for t in g[1:]) if raw else " ".join(g[1:])
+            self.rows.append({"flag": g[0], "raw": list(g[1:]), "shown": shown, "value": shown, "on": True})
+        self.render()
+
+    def collect(self) -> None:
+        for r in self.rows:
+            if "var" in r:
+                r["value"] = r["var"].get() if r.get("kind") != "flag" else ""
+                if r.get("kind") == "flag":
+                    r["on"] = bool(r["var"].get())
+
+    def groups(self) -> list[list[str]]:
+        """[option, value tokens...] for each row that's on, in order; an unchanged value keeps its tokens as written."""
+        self.collect()
+        out = []
+        for r in self.rows:
+            if r.get("kind") == "flag":
+                if r["on"]:
+                    out.append([r["flag"]])
+                continue
+            v = r["value"].strip()
+            if v == r["shown"].strip():
+                out.append([r["flag"], *r["raw"]])
+                continue
+            opt = self.catalog.find(r["flag"]) if self.catalog else None
+            many = (opt.nargs > 1) if opt and opt.kind != "any" else len(r["raw"]) > 1
+            values = [unquote(t) for t in split_command(v)] if many else ([v] if v else [])
+            out.append([r["flag"], *(self.quote(x) for x in values)])
+        return out
+
+    def problems(self) -> list[str]:
+        """What's wrong, row by row (the rows are marked red); empty when the settings can be saved."""
+        self.collect()
+        out = []
+        for r in self.rows:
+            msg = self.check(r)
+            r["label"].config(fg=RED if msg else CMD_COLORS["flag"]) if "label" in r else None
+            if msg:
+                out.append(msg)
+        return out
+
+    def check(self, r: dict) -> str:
+        if not self.catalog:
+            return ""
+        if r.get("kind") == "flag":
+            return ""
+        value = r.get("value", "")
+        expanded = self.expand(value)
+        if "$" in expanded:  # a script variable set by code: its value isn't known until it runs
+            return "" if self.catalog.find(r["flag"]) else self.catalog.check(r["flag"], "", self.engine_label)
+        return self.catalog.check(r["flag"], unquote(expanded), self.engine_label)
+
+    # ---- editing ----
+
+    def snapshot(self) -> None:
+        self.collect()
+        self.history.append([dict((k, v) for k, v in r.items() if k not in ("var", "label", "widget")) for r in self.rows])
+        del self.history[:-30]
+
+    def undo(self) -> bool:
+        if not self.history:
+            return False
+        self.rows = self.history.pop()
+        self.render()
+        return True
+
+    def find_rows(self, *flags: str) -> list[dict]:
+        self.collect()
+        names = set(flags)
+        if self.catalog:
+            for f in flags:
+                o = self.catalog.find(f)
+                if o:
+                    names |= set(o.names)
+        return [r for r in self.rows if r["flag"] in names]
+
+    def set_value(self, flag: str, value: str, after: str | None = None) -> str:
+        """Sets an option (adding it when it isn't there); returns its old value, or None if it was added."""
+        rows = self.find_rows(flag)
+        if rows:
+            old = rows[0]["value"]
+            rows[0]["value"] = value
+            if isinstance(rows[0].get("var"), tk.StringVar):
+                rows[0]["var"].set(value)
+            return old
+        row = {"flag": flag, "raw": [], "shown": "\0", "value": value, "on": True}
+        at = len(self.rows)
+        if after:
+            hits = [i for i, r in enumerate(self.rows) if r in self.find_rows(after)]
+            at = hits[-1] + 1 if hits else at
+        self.rows.insert(at, row)
+        return None
+
+    def remove_rows(self, rows: list[dict]) -> None:
+        self.rows = [r for r in self.rows if not any(r is x for x in rows)]
+
+    def add(self) -> None:
+        name = self.add_var.get().strip().split(" ")[0]
+        if not name:
+            return
+        opt = self.catalog.find(name) if self.catalog else None
+        if self.catalog and not opt:
+            self.help.config(text=f"✗ {name} isn't a {self.engine_label} setting. Pick one from the list.", fg=RED)
+            return
+        if not name.startswith("-"):
+            self.help.config(text="✗ A setting starts with - or --.", fg=RED)
+            return
+        self.snapshot()
+        self.rows.append({"flag": name, "raw": [], "shown": "\0", "value": "", "on": True})
+        self.add_var.set("")
+        self.add_box.config(values=self.catalog.names() if self.catalog else [])
+        self.render()
+        new = self.rows[-1]
+        if "widget" in new:
+            new["widget"].focus_set()
+        self.canvas.update_idletasks()
+        self.canvas.yview_moveto(1.0)
+        self._describe(name)
+
+    def delete(self, row: dict) -> None:
+        self.snapshot()
+        self.remove_rows([row])
+        self.render()
+
+    # ---- the form ----
+
+    def render(self) -> None:
+        self.collect()
+        for child in self.form.winfo_children():
+            child.destroy()
+        for i, r in enumerate(self.rows):
+            self._row(i, r)
+        if not self.rows:
+            tk.Label(self.form, text="No settings yet: add one below.", bg=BAR_BG, fg=DIM, font=FONT_SMALL).grid(
+                row=0, column=0, sticky="w", pady=8)
+        self.problems()
+
+    def _row(self, i: int, r: dict) -> None:
+        opt = self.catalog.find(r["flag"]) if self.catalog else None
+        kind = opt.kind if opt else "text"
+        if kind == "flag" and r["value"].strip():
+            kind = "text"  # a value where none belongs: show it so it can be fixed
+        r["kind"] = kind
+        lab = tk.Label(self.form, text=r["flag"], bg=BAR_BG, fg=CMD_COLORS["flag"], font=("Consolas", 10), anchor="w")
+        lab.grid(row=i, column=0, sticky="w", padx=(0, 12), pady=2)
+        lab.bind("<Enter>", lambda *_e, r=r: self._describe(r["flag"], r))
+        r["label"] = lab
+        widget, browse = None, None
+        if kind == "flag":
+            r["var"] = tk.BooleanVar(value=r.get("on", True))
+            widget = tk.Checkbutton(self.form, variable=r["var"], bg=BAR_BG, activebackground=BAR_BG,
+                                    selectcolor=BG, fg=FG, relief="flat", highlightthickness=0, anchor="w")
+            widget.grid(row=i, column=1, sticky="w", pady=2)
+        else:
+            r["var"] = tk.StringVar(value=r["value"])
+            if kind in ("choice",) and opt and "$" not in r["value"]:
+                values = list(opt.choices) + ([""] if opt.optional else [])
+                widget = ttk.Combobox(self.form, textvariable=r["var"], values=values, style="QT.TCombobox",
+                                      font=FONT_DIM, state="readonly")
+                widget.bind("<<ComboboxSelected>>", lambda *_e, r=r: self._changed(r))
+            else:
+                widget = styled_entry(self.form, r["var"])
+                widget.config(font=("Consolas", 10))
+            widget.grid(row=i, column=1, sticky="we", pady=2, ipady=2)
+            if kind == "path" and opt:
+                browse = styled_button(self.form, "Browse…", lambda r=r, o=opt: self._browse(r, o))
+                browse.config(padx=8, pady=0, font=FONT_SMALL)
+                browse.grid(row=i, column=2, sticky="w", padx=(6, 0))
+            if isinstance(widget, tk.Entry):
+                widget.after_idle(lambda w=widget: w.xview_moveto(1.0))  # a long path shows its file name
+        r["widget"] = widget
+        r["var"].trace_add("write", lambda *_a, r=r: self._changed(r))
+        widget.bind("<FocusIn>", lambda *_e, r=r: self._describe(r["flag"], r), add="+")
+        x = tk.Label(self.form, text="✕", bg=SEP, fg=FG, font=FONT_SMALL, width=3, cursor="hand2")
+        x.grid(row=i, column=3, sticky="e", padx=(6, 0), pady=2)
+        x.bind("<Button-1>", lambda *_e, r=r: self.delete(r))
+
+    def _changed(self, r: dict) -> None:
+        if "var" not in r:
+            return
+        r["value"] = r["var"].get() if r.get("kind") != "flag" else ""
+        if r.get("kind") == "flag":
+            r["on"] = bool(r["var"].get())
+        msg = self.check(r)
+        r["label"].config(fg=RED if msg else CMD_COLORS["flag"])
+        if msg:
+            self.help.config(text=f"✗ {msg}", fg=RED)
+        else:
+            self._describe(r["flag"], r)
+
+    def _describe(self, flag: str, r: dict | None = None) -> None:
+        if r is not None:
+            msg = self.check(r)
+            if msg:
+                self.help.config(text=f"✗ {msg}", fg=RED)
+                return
+        opt = self.catalog.find(flag) if self.catalog else None
+        if not opt:
+            self.help.config(text="", fg=DIM)
+            return
+        names = ", ".join(opt.names)
+        takes = {"flag": "on/off", "number": "a number", "path": "a file", "choice": "one of " + ", ".join(opt.choices),
+                 "choices": "a comma list of " + ", ".join(opt.choices), "text": opt.placeholder or "text",
+                 "any": "a value if it needs one"}.get(opt.kind, "")
+        self.help.config(text=f"{names}  ·  takes {takes}\n{opt.help}".strip(), fg=DIM)
+
+    def _browse(self, r: dict, opt: "Option") -> None:
+        from tkinter import filedialog
+
+        cur = unquote(self.expand(r["var"].get().strip()))
+        start = cur if os.path.isdir(cur) else os.path.dirname(cur) if cur else ""
+        if opt.folder:
+            path = filedialog.askdirectory(parent=self.winfo_toplevel(), initialdir=start or None)
+        else:
+            path = filedialog.askopenfilename(parent=self.winfo_toplevel(), initialdir=start or None)
+        if path:
+            r["var"].set(os.path.normpath(path))
+
+    def _filter(self, e) -> None:
+        if e.keysym in ("Return", "Up", "Down", "Escape"):
+            return
+        text = self.add_var.get().strip().lower()
+        names = self.catalog.names() if self.catalog else []
+        if text:
+            names = [n for n in names if text in n.lower()] or names
+        self.add_box.config(values=names)
+        if text:
+            self._describe(self.add_var.get().strip())
+
+    def _wheel(self, e) -> None:
+        try:
+            over = self.winfo_containing(e.x_root, e.y_root)
+        except (KeyError, tk.TclError):
+            return
+        if over is not None and str(over).startswith(str(self.canvas)) and not isinstance(over, ttk.Combobox):
+            self.canvas.yview_scroll(int(-e.delta / 120), "units")
+
+
+def load_catalog_async(meter: "Meter", engine: "Engine", program: str, done) -> None:
+    """Reads an engine's settings off the window's thread (Strata's takes a few seconds the first time)."""
+    def work():
+        try:
+            cat = engine.catalog(program)
+            err = "" if cat else f"couldn't read the settings of {program}"
+        except Exception as e:  # noqa: BLE001
+            cat, err = None, f"couldn't read the settings: {e}"
+        meter.commands.put(lambda: done(cat, err))
+
+    threading.Thread(target=work, daemon=True).start()
+
+
 class LauncherDialog:
-    """Add or edit one launcher: a name and the command line that starts the server."""
+    """Add or edit one launcher. A known engine's command (llama-server) shows as a settings form; anything else, or
+    on request, as text."""
 
     def __init__(self, parent: "ServersDialog", launcher: dict | None, port: str | None = None):
         self.parent = parent
@@ -1492,14 +1873,30 @@ class LauncherDialog:
         self.port = port or (launcher_url(launcher["command"]) if launcher and launcher.get("command") else None)
         self.win = w = new_window(parent.m, f"launcher for {port_of(self.port)}" if self.port else "launcher")
         lch = launcher or {"name": "", "command": "", "cwd": ""}
+        self.parts: dict | None = None
+        self.engine = None
+        self.mode = "text"
 
         self.name, self.short = name_fields(w, lch)
 
-        tk.Label(w, text="Command line or PowerShell script that starts the server", bg=BG, fg=DIM,
-                 font=FONT_SMALL).grid(row=2, column=0, columnspan=2, sticky="w")
-        box = tk.Frame(w, bg=BG)
-        box.grid(row=3, column=0, columnspan=2, sticky="we", pady=(2, 8))
-        self.cmd = tk.Text(box, width=78, height=18, font=("Consolas", 10), bg=BAR_BG, fg=FG, insertbackground=FG,
+        head = tk.Frame(w, bg=BG)
+        head.grid(row=2, column=0, columnspan=2, sticky="we")
+        self.head_text = tk.Label(head, text="", bg=BG, fg=DIM, font=FONT_SMALL)
+        self.head_text.pack(side="left")
+        self.switch = tk.Label(head, text="", bg=BG, fg=DIM, font=FONT_SMALL, cursor="hand2")
+        self.switch.pack(side="right")
+        self.switch.bind("<Button-1>", lambda _e: self.toggle())
+        self.tidy_link = tk.Label(head, text="Tidy layout", bg=BG, fg=DIM, font=FONT_SMALL, cursor="hand2")
+        self.tidy_link.bind("<Button-1>", lambda _e: self.tidy())
+
+        self.body = tk.Frame(w, bg=BG)
+        self.body.grid(row=3, column=0, columnspan=2, sticky="we", pady=(2, 8))
+        self.body.columnconfigure(0, weight=1)
+
+        # text mode
+        self.text_box = box = tk.Frame(self.body, bg=BG)
+        box.columnconfigure(0, weight=1)
+        self.cmd = tk.Text(box, width=96, height=20, font=("Consolas", 10), bg=BAR_BG, fg=FG, insertbackground=FG,
                            relief="flat", wrap="none", undo=True, highlightthickness=1, highlightcolor=GREEN,
                            highlightbackground=SEP, padx=8, pady=6)
         ys = tk.Scrollbar(box, orient="vertical", command=self.cmd.yview)
@@ -1508,25 +1905,39 @@ class LauncherDialog:
         self.cmd.grid(row=0, column=0, sticky="nsew")
         ys.grid(row=0, column=1, sticky="ns")
         xs.grid(row=1, column=0, sticky="we")
-        box.columnconfigure(0, weight=1)
         for tag, color in CMD_COLORS.items():
             self.cmd.tag_configure(tag, foreground=color)
         text = lch.get("command", "")
         self.cmd.insert("1.0", text if is_script(text) else format_command(text))
         self.cmd.bind("<<Paste>>", lambda _e: self.win.after(1, self.tidy))
-        tidy = tk.Label(w, text="Tidy layout", bg=BG, fg=DIM, font=FONT_SMALL, cursor="hand2")
-        tidy.grid(row=2, column=1, sticky="e")
-        tidy.bind("<Button-1>", lambda _e: self.tidy())
+        self.cmd.bind("<KeyRelease>", lambda _e: self.describe())
+
+        # settings mode
+        self.form_box = fb = tk.Frame(self.body, bg=BG)
+        fb.columnconfigure(1, weight=1)
+        tk.Label(fb, text="Executable", bg=BG, fg=DIM, font=FONT_SMALL).grid(row=0, column=0, sticky="w")
+        self.program = tk.StringVar()
+        pe = styled_entry(fb, self.program)
+        pe.config(font=("Consolas", 10))
+        pe.grid(row=0, column=1, sticky="we", ipady=3, padx=(8, 0))
+        pe.bind("<FocusOut>", lambda _e: self.program_changed())
+        b = styled_button(fb, "Browse…", self.browse_program)
+        b.config(padx=8, font=FONT_SMALL)
+        b.grid(row=0, column=2, padx=(6, 0))
+        self.script_note = tk.Label(fb, text="", bg=BG, fg=DIM, font=FONT_SMALL, anchor="w", justify="left",
+                                    cursor="hand2")
+        self.script_note.grid(row=1, column=0, columnspan=3, sticky="we", pady=(4, 0))
+        self.script_note.bind("<Button-1>", lambda _e: self.toggle())
+        self.editor = ParamEditor(fb, "llama-server", quote=quote_token, expand=self.expand_value, width=700)
+        self.editor.grid(row=2, column=0, columnspan=3, sticky="we", pady=(8, 0))
 
         tk.Label(w, text="Working folder (optional)", bg=BG, fg=DIM, font=FONT_SMALL).grid(
             row=4, column=0, sticky="w")
         self.cwd = tk.StringVar(value=lch.get("cwd", ""))
         styled_entry(w, self.cwd).grid(row=5, column=0, columnspan=2, sticky="we", ipady=4, pady=(2, 8))
 
-        self.info = tk.Label(w, text="", bg=BG, fg=DIM, font=FONT_SMALL, anchor="w", justify="left", wraplength=480)
+        self.info = tk.Label(w, text="", bg=BG, fg=DIM, font=FONT_SMALL, anchor="w", justify="left", wraplength=720)
         self.info.grid(row=6, column=0, columnspan=2, sticky="we", pady=(0, 10))
-        self.cmd.bind("<KeyRelease>", lambda _e: self.describe())
-        self.describe()
 
         btns = tk.Frame(w, bg=BG)
         btns.grid(row=7, column=0, columnspan=2, sticky="we")
@@ -1535,12 +1946,135 @@ class LauncherDialog:
         styled_button(btns, "Save", self.save, primary=True).pack(side="right")
         styled_button(btns, "Cancel", w.destroy).pack(side="right", padx=(0, 6))
         w.bind("<Escape>", lambda _e: w.destroy())
-        show_window(w, self.cmd)
+        w.bind("<Control-z>", self.undo)
+
+        if not self.to_settings(quiet=True):
+            self.show_text()
+        self.describe()
+        show_window(w, self.cmd if self.mode == "text" else pe)
+
+    # ---- the two views ----
+
+    def show_text(self) -> None:
+        self.mode = "text"
+        self.form_box.grid_remove()
+        self.text_box.grid(row=0, column=0, sticky="we")
+        self.head_text.config(text="Command line or PowerShell script that starts the server")
+        self.tidy_link.pack(side="right", padx=(0, 14))
+        self.update_switch()
+        self.describe()
+
+    def update_switch(self) -> None:
+        if self.mode == "settings":
+            self.switch.config(text="Edit as text")
+        else:
+            parts = split_launch(self.text_command())
+            eng = engine_for(self.resolve(parts["program"], parts)) if parts else None
+            self.switch.config(text=f"Edit as {eng.label} settings" if eng else "")
+
+    def to_settings(self, quiet: bool = False) -> bool:
+        """Switches to the settings form, if the command is a known engine's program with its options."""
+        c = self.text_command() if self.mode == "text" else self.command()
+        parts = split_launch(c) if c else None
+        eng = engine_for(self.resolve(parts["program"], parts)) if parts else None
+        if not eng:
+            if not quiet:
+                self.info.config(text="The settings form is for a known engine's program followed by its options "
+                                      "(llama-server ...).", fg=YELLOW)
+            return False
+        self.parts, self.engine, self.mode = parts, eng, "settings"
+        self.text_box.grid_remove()
+        self.tidy_link.pack_forget()
+        self.form_box.grid(row=0, column=0, sticky="we")
+        self.head_text.config(text=f"{eng.label} settings")
+        self.program.set(unquote(parts["program"]))
+        lines = [ln for ln in (parts["preamble"] + "\n" + parts["postamble"]).split("\n") if ln.strip()]
+        self.script_note.config(text=(f"PowerShell script: {len(lines)} lines around the command (variables, "
+                                      "checks) stay as they are. Edit as text to change them.") if parts["script"] else "")
+        self.editor.engine_label = eng.label
+        self.editor.set_groups(parts["groups"])
+        self.load_catalog()
+        self.update_switch()
+        return True
+
+    def toggle(self) -> None:
+        if self.mode == "settings":
+            c = self.command()
+            self.cmd.delete("1.0", "end")
+            self.cmd.insert("1.0", c if is_script(c) else format_command(c))
+            self.show_text()
+        else:
+            self.to_settings()
+
+    def load_catalog(self) -> None:
+        program = self.resolve(self.program.get().strip(), self.parts)
+        self.editor.count.config(text=f"reading the {self.engine.label}'s settings…", fg=DIM)
+
+        def done(cat, err):
+            if window_alive(self.win):
+                self.editor.set_catalog(cat, err)
+
+        load_catalog_async(self.parent.m, self.engine, program, done)
+
+    # ---- reading the command ----
+
+    def resolve(self, program: str, parts: dict | None) -> str:
+        """The program file a (script's) command runs: its variable filled in."""
+        if parts and parts.get("script") and program.startswith("$"):
+            program = expand_ps(parts["preamble"] + "\n& " + program).rsplit("& ", 1)[-1]
+        return unquote(program.strip())
+
+    def expand_value(self, value: str) -> str:
+        if self.parts and self.parts.get("script") and "$" in value:
+            return expand_ps(self.parts["preamble"] + "\n" + value).rsplit("\n", 1)[-1]
+        return value
+
+    def text_command(self) -> str:
+        text = self.cmd.get("1.0", "end-1c")
+        return text.strip("\n") if is_script(text) else parse_command(text)
+
+    def command(self) -> str:
+        if self.mode == "text":
+            return self.text_command()
+        program = self.program.get().strip()
+        program = program if program.startswith("$") else quote_token(program) if " " in program else program
+        return join_launch(self.parts, program, self.editor.groups())
+
+    def program_changed(self) -> None:
+        if self.mode != "settings":
+            return
+        eng = engine_for(self.resolve(self.program.get().strip(), self.parts))
+        if eng and eng is not self.engine:
+            self.engine = eng
+            self.editor.engine_label = eng.label
+        if eng:
+            self.load_catalog()
+
+    def browse_program(self) -> None:
+        from tkinter import filedialog
+
+        cur = self.resolve(self.program.get().strip(), self.parts)
+        path = filedialog.askopenfilename(parent=self.win, initialdir=os.path.dirname(cur) if cur else None,
+                                          filetypes=[("Programs", "*.exe"), ("All files", "*.*")])
+        if path:
+            self.program.set(os.path.normpath(path))
+            self.program_changed()
+
+    def undo(self, _e=None):
+        if self.mode == "settings" and not isinstance(self.win.focus_get(), (tk.Entry, ttk.Combobox)):
+            if self.editor.undo():
+                self.info.config(text="Undone.", fg=DIM)
+            return "break"
+        return None
+
+    # ---- fitting ----
 
     def fit(self) -> None:
-        """llama.cpp's own fit: the most layers and expert weights the GPU's free memory holds, written into the box."""
+        """llama.cpp's own fit: the most layers and expert weights the GPU's free memory holds."""
         c = self.command()
-        if not c or STRATA_CONTROL.search(c):
+        parts = split_launch(c) if c else None
+        if not parts or STRATA_CONTROL.search(c) or not isinstance(engine_for(self.resolve(parts["program"], parts)),
+                                                                   LlamaServer):
             self.info.config(text="Fit works for llama-server launchers.", fg=DIM)
             return
         busy = [port_of(u) for u, p in self.parent.m.pollers.items()
@@ -1558,8 +2092,11 @@ class LauncherDialog:
                 if res.get("error"):
                     self.info.config(text=f"✗ Couldn't fit: {res['error']}", fg=RED)
                     return
-                replace_text(self.cmd, fitted_text(self.cmd.get("1.0", "end-1c"), res["ngl"], res["ot"]))
-                self.highlight()
+                if self.mode == "settings":
+                    self.apply_fit(res)
+                else:
+                    replace_text(self.cmd, fitted_text(self.cmd.get("1.0", "end-1c"), res["ngl"], res["ot"]))
+                    self.highlight()
                 layers = sorted({int(n) for o in res["ot"] for n in re.findall(r"blk\\\.(\d+)\\\.", o)})
                 cpu = f"; expert weights of layers {layers[0]}-{layers[-1]} stay on the CPU" if layers else \
                     "; everything fits on the GPU"
@@ -1572,16 +2109,27 @@ class LauncherDialog:
 
         threading.Thread(target=work, daemon=True).start()
 
-    def command(self) -> str:
-        text = self.cmd.get("1.0", "end-1c")
-        return text.strip("\n") if is_script(text) else parse_command(text)
+    def apply_fit(self, res: dict) -> None:
+        ed = self.editor
+        ed.snapshot()
+        ed.remove_rows([r for r in ed.find_rows(*FIT_OUTPUT_FLAGS) if r["flag"] not in ("-ngl", "--gpu-layers",
+                                                                                         "--n-gpu-layers")])
+        ed.remove_rows([r for r in ed.find_rows("-ot") if "blk\\." in r["value"]])  # an earlier fit's
+        ed.set_value("-ngl", res["ngl"])
+        if res["ot"]:
+            ngl = ed.find_rows("-ngl")
+            at = ed.rows.index(ngl[0]) + 1 if ngl else len(ed.rows)
+            ed.rows.insert(at, {"flag": "-ot", "raw": [], "shown": "\0", "value": ",".join(res["ot"]), "on": True})
+        ed.render()
+
+    # ---- text view helpers ----
 
     def tidy(self) -> None:
         """Lay a pasted or edited command out one flag per line again (a script stays as written)."""
         if is_script(self.cmd.get("1.0", "end-1c")):
             self.describe()
             return
-        c = self.command()
+        c = self.text_command()
         if c:
             self.cmd.delete("1.0", "end")
             self.cmd.insert("1.0", format_command(c))
@@ -1611,7 +2159,9 @@ class LauncherDialog:
                     t.tag_add("string", a, b)
 
     def describe(self) -> None:
-        self.highlight()
+        if self.mode == "text":
+            self.highlight()
+            self.update_switch()
         c = self.command()
         if c:
             kind = "PowerShell script · " if is_script(c) else ""
@@ -1622,6 +2172,28 @@ class LauncherDialog:
         elif self.port:
             self.info.config(text=f"Paste the command line or script that starts the server on {port_of(self.port)} "
                                   f"(--port {port_of(self.port).lstrip(':')}).", fg=DIM)
+
+    # ---- saving ----
+
+    def option_problems(self, c: str) -> list[str]:
+        """The engine's own check of the options: unknown ones and values they don't take."""
+        if self.mode == "settings":
+            return self.editor.problems() if self.editor.catalog else []
+        parts = split_launch(c)
+        eng = engine_for(self.resolve(parts["program"], parts)) if parts else None
+        cat = eng.catalog(self.resolve(parts["program"], parts)) if eng else None
+        if not cat:
+            return []
+        self.parts = parts
+        out = []
+        for g in parts["groups"]:
+            value = self.expand_value(" ".join(unquote(t) for t in g[1:]))
+            if cat.find(g[0]) and "$" in value:
+                continue  # a variable set by code: its value isn't known until the script runs
+            msg = cat.check(g[0], unquote(value), eng.label)
+            if msg:
+                out.append(msg)
+        return out
 
     def problem(self, c: str) -> str:
         """Why a command can't run as a launcher, or ""."""
@@ -1645,6 +2217,10 @@ class LauncherDialog:
         missing = missing_files(c, self.cwd.get().strip() or None)
         if missing:
             return f"File not found: {missing[0]}"
+        bad = self.option_problems(c)
+        if bad:
+            more = f" (and {len(bad) - 1} more, marked red)" if len(bad) > 1 else ""
+            return bad[0] + more
         return ""
 
     def save(self) -> None:
@@ -1660,8 +2236,9 @@ class LauncherDialog:
 
 
 class StrataDialog:
-    """Edit a Strata launcher's launch profile (%LOCALAPPDATA%\\Strata\\launch\\<name>.json) itself: its port and engine
-    options. Strata keeps options changed by hand as the person's own (user_args), so its setup won't undo them."""
+    """Edit a Strata launcher's launch profile (%LOCALAPPDATA%\\Strata\\launch\\<name>.json) itself: its port and the
+    engine settings, as a form of the Strata engine's real options. Strata keeps options changed by hand as the
+    person's own (user_args), so its setup won't undo them."""
 
     def __init__(self, parent: "ServersDialog", launcher: dict):
         self.parent = parent
@@ -1690,28 +2267,22 @@ class StrataDialog:
         model = self.prof.get("model_name") or ""
         tk.Label(pf, text=f"model {model}" if model else "", bg=BG, fg=DIM, font=FONT_SMALL).pack(side="left", padx=(16, 0))
 
-        tk.Label(w, text="Engine options, one per line (the profile's \"args\")", bg=BG, fg=DIM,
+        tk.Label(w, text="Engine settings (the profile's \"args\")", bg=BG, fg=DIM,
                  font=FONT_SMALL).grid(row=5, column=0, columnspan=2, sticky="w")
-        box = tk.Frame(w, bg=BG)
-        box.grid(row=6, column=0, columnspan=2, sticky="we", pady=(2, 8))
-        self.text = tk.Text(box, width=96, height=20, font=("Consolas", 10), bg=BAR_BG, fg=FG, insertbackground=FG,
-                            relief="flat", wrap="none", undo=True, highlightthickness=1, highlightcolor=GREEN,
-                            highlightbackground=SEP, padx=8, pady=6)
-        ys = tk.Scrollbar(box, orient="vertical", command=self.text.yview)
-        xs = tk.Scrollbar(box, orient="horizontal", command=self.text.xview)
-        self.text.config(yscrollcommand=ys.set, xscrollcommand=xs.set)
-        self.text.grid(row=0, column=0, sticky="nsew")
-        ys.grid(row=0, column=1, sticky="ns")
-        xs.grid(row=1, column=0, sticky="we")
-        box.columnconfigure(0, weight=1)
-        for tag, color in CMD_COLORS.items():
-            self.text.tag_configure(tag, foreground=color)
-        self.text.insert("1.0", format_args(self.prof.get("args") or []))
-        self.text.bind("<KeyRelease>", lambda _e: self.highlight())
-        self.highlight()
+        self.editor = ParamEditor(w, "Strata engine", width=720)
+        self.editor.grid(row=6, column=0, columnspan=2, sticky="we", pady=(2, 8))
+        self.editor.set_groups(arg_groups([str(a) for a in self.prof.get("args") or []]), raw=False)
+        self.engine_exe = strata_engine_exe(STRATA_DIR, str(self.prof.get("exe") or ""))
+        if self.engine_exe:
+            self.editor.count.config(text="reading the Strata engine's settings…", fg=DIM)
+            load_catalog_async(parent.m, StrataEngine(), self.engine_exe,
+                               lambda cat, err: self.editor.set_catalog(cat, err) if window_alive(self.win) else None)
+        else:
+            self.editor.set_catalog(None, "Strata's engine wasn't found, so the settings can't be checked")
 
         text = ("Save writes the profile now (a copy of the old one is kept in "
-                f"{os.path.join(CONFIG_DIR, 'strata-backups')}). Strata reads it when its server starts.")
+                f"{os.path.join(CONFIG_DIR, 'strata-backups')}). Strata reads it when its server starts: "
+                "use Restart, not Unload/Load.")
         self.bad = strata_bad_flags(launcher["command"])
         if self.bad:
             text = (f"⚠ This launcher's command line has options Strata's server doesn't take, so it can't start: "
@@ -1726,52 +2297,39 @@ class StrataDialog:
         styled_button(btns, "Save", self.save, primary=True).pack(side="right")
         styled_button(btns, "Cancel", w.destroy).pack(side="right", padx=(0, 6))
         w.bind("<Escape>", lambda _e: w.destroy())
-        show_window(w, self.text)
+        w.bind("<Control-z>", self.undo)
+        show_window(w, e)
 
-    def highlight(self) -> None:
-        t = self.text
-        for tag in CMD_COLORS:
-            t.tag_remove(tag, "1.0", "end")
-        for n, line in enumerate(t.get("1.0", "end-1c").split("\n"), start=1):
-            if line.lstrip().startswith("#"):
-                t.tag_add("comment", f"{n}.0", f"{n}.end")
-                continue
-            for m in CMD_TOKEN.finditer(line):
-                tok, a, b = m.group(0), f"{n}.{m.start()}", f"{n}.{m.end()}"
-                if tok.startswith("--"):
-                    t.tag_add("flag", a, b)
-                elif tok.startswith('"') or "\\" in tok:
-                    t.tag_add("string", a, b)
+    def undo(self, _e=None):
+        if not isinstance(self.win.focus_get(), (tk.Entry, ttk.Combobox)) and self.editor.undo():
+            self.info.config(text="Undone.", fg=DIM)
+            return "break"
+        return None
 
     def fit(self) -> None:
         """Strata's own hardware values for this model (what its setup chose for this PC, and its tuner checked)
-        written into the options; other options stay as they are."""
+        written into the settings; other settings stay as they are."""
         ref = strata_reference(self.prof)
         hw = strata_hw_values(ref[1]) if ref else {}
         if not hw:
             self.info.config(text="✗ Strata hasn't set this model up on this PC, so it has no values to use.", fg=RED)
             return
-        groups: list[list[str]] = []
-        for a in parse_args(self.text.get("1.0", "end-1c")):
-            if a.startswith("--") or not groups:
-                groups.append([a])
-            else:
-                groups[-1].append(a)
+        ed = self.editor
+        ed.snapshot()
         changes = []
         for flag, values in hw.items():
-            old = next((g for g in groups if g[0] == flag), None)
+            value = " ".join(values)
+            old = ed.set_value(flag, value)
             if old is None:
-                groups.append([flag, *values])
-                changes.append(f"{flag} {' '.join(values)} (added)")
-            elif old[1:] != values:
-                changes.append(f"{flag} {' '.join(old[1:])} → {' '.join(values)}")
-                old[1:] = values
+                changes.append(f"{flag} {value} (added)")
+            elif old.strip() != value:
+                changes.append(f"{flag} {old.strip()} → {value}")
         if not changes:
-            self.info.config(text="✓ These options already match Strata's values for this PC. "
+            ed.history.pop()
+            self.info.config(text="✓ These settings already match Strata's values for this PC. "
                                   + strata_tune_note(ref[0]), fg=GREEN)
             return
-        replace_text(self.text, format_args([a for g in groups for a in g]))
-        self.highlight()
+        ed.render()
         self.info.config(text="✓ Set to Strata's values for this PC: " + "; ".join(changes) + ". "
                               + strata_tune_note(ref[0]) + " Press Save to keep them; Ctrl+Z undoes it.", fg=GREEN)
 
@@ -1779,9 +2337,11 @@ class StrataDialog:
         if not port.isdigit() or not 0 < int(port) < 65536:
             return "Enter a port number, for example 8080."
         if not args:
-            return "Enter the engine options."
-        if not args[0].startswith("--"):
-            return f"The first line should start with an option (--name), not {args[0]}."
+            return "Add the engine settings."
+        bad = self.editor.problems()
+        if bad:
+            more = f" (and {len(bad) - 1} more, marked red)" if len(bad) > 1 else ""
+            return bad[0] + more
         for a in args:
             if re.match(r"^[A-Za-z]:\\", a) and not os.path.exists(a):
                 return f"File not found: {a}"
@@ -1792,7 +2352,8 @@ class StrataDialog:
         return ""
 
     def save(self) -> None:
-        args, port = parse_args(self.text.get("1.0", "end-1c")), self.port.get().strip()
+        args = [t for g in self.editor.groups() for t in g]
+        port = self.port.get().strip()
         why = self.problem(args, port)
         if why:
             self.info.config(text=f"✗ {why}", fg=RED)
@@ -1814,6 +2375,17 @@ class StrataDialog:
                 else "✓ Launcher saved here. Press Save to apply.")
         self.parent.put_launcher(self.original, lch, self.short.get().strip(), note=note)
         self.win.destroy()
+
+
+def arg_groups(args: list[str]) -> list[list[str]]:
+    """A Strata profile's args as [option, values...] groups."""
+    groups: list[list[str]] = []
+    for a in args:
+        if a.startswith("--") or not groups:
+            groups.append([a])
+        else:
+            groups[-1].append(a)
+    return groups
 
 
 class ServersDialog:
