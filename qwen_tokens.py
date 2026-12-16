@@ -68,6 +68,10 @@ RED = "#ef5350"
 FONT = ("Segoe UI Semibold", 10)
 FONT_DIM = ("Segoe UI", 10)
 FONT_SMALL = ("Segoe UI", 9)
+# the widest each number column of the bar usually gets (grid column: text, font): that room is kept while a row
+# is serving, so numbers that gain or lose a digit don't resize the columns and shake the bar
+COLUMN_ROOM = {2: ("888.8 tok/s", FONT), 5: ("· 888.8K tok", FONT_DIM), 6: ("· 8888 ppts", FONT_DIM),
+               8: ("888.8K / 888K", FONT_DIM)}
 
 
 # --------------------------------------------------------------------------- config
@@ -872,6 +876,8 @@ class Poller:
         self.kind = ""  # "llama" | "strata", learned from /health
         self.loaded = True  # Strata: is the model in memory
         self._strata_prev = (False, 0, 0)  # (busy, generated, prompt_tokens)
+        self.metrics: dict | None = None  # Strata: the last /metrics answer (the stats window shows it)
+        self.slots: list | None = None  # llama-server: the last /slots answer
         self.lock = threading.Lock()
         self._stop = threading.Event()
 
@@ -882,6 +888,11 @@ class Poller:
                 "out_rate": self.out_rate, "pp_rate": self.pp_rate, "used": self.used, "ctx": self.ctx,
                 "down_since": self.down_since, "kind": self.kind, "loaded": self.loaded,
             }
+
+    def details(self) -> tuple[dict | None, list | None]:
+        """The last full answers from the server, for the stats window."""
+        with self.lock:
+            return self.metrics, self.slots
 
     def _offline(self, e: Exception) -> None:
         # a busy server can be slow to answer: only call it offline after a few misses in a row,
@@ -894,6 +905,7 @@ class Poller:
                     self.down_since = time.monotonic()
                 self.up, self.busy, self.error = False, False, str(e)
                 self.name, self.kind = "", ""  # another server may come up on this port
+                self.metrics = self.slots = None
                 self._name_at = 0.0
 
     def _poll_strata(self) -> None:
@@ -936,6 +948,7 @@ class Poller:
             self._name_at = now
             self.name = short_model(eng.get("model") or "") or model_name(self.url)
         with self.lock:
+            self.metrics = m
             self.up, self.busy, self.error = True, busy, ""
             self.loaded = state != "unloaded"
             self.ctx = int(eng.get("context") or eng.get("max_context") or self.ctx or 0)
@@ -1010,6 +1023,7 @@ class Poller:
                 best = entry
 
         with self.lock:
+            self.slots = slots
             self.up, self.busy, self.error = True, busy_any, ""
             if best:
                 self.ctx = best[0]
@@ -2771,6 +2785,431 @@ class ServersDialog:
 
 # --------------------------------------------------------------------------- bar rows
 
+# --------------------------------------------------------------------------- stats window
+
+CARD_BG = "#17181b"
+BLUE = "#5aa9e6"
+FONT_BIG = ("Segoe UI Semibold", 22)
+FONT_MID = ("Segoe UI Semibold", 12)
+FINISH_WORDS = {"stop": ("Done", DIM), "length": ("Max tokens", YELLOW), "cancel": ("Cancelled", DIM),
+                "disconnect": ("Disconnected", DIM), "error": ("Error", RED), "tool_calls": ("Tool call", DIM),
+                "timeout": ("Timed out", RED)}
+
+
+def blend(color: str, into: str = CARD_BG, amount: float = 0.25) -> str:
+    """A color mixed into the card's background (Tk has no transparency): the shade under a sparkline."""
+    a, b = int(color[1:], 16), int(into[1:], 16)
+    mix = [round(((a >> s) & 255) * amount + ((b >> s) & 255) * (1 - amount)) for s in (16, 8, 0)]
+    return "#%02x%02x%02x" % tuple(mix)
+
+
+def num(v, digits: int = 0) -> str:
+    """A number with thousands separators, or a dash."""
+    if not isinstance(v, (int, float)):
+        return "—"
+    return f"{v:,.{digits}f}"
+
+
+class Spark:
+    """A minute of one reading as a small line chart."""
+
+    def __init__(self, parent, color: str, height: int = 38):
+        self.c = tk.Canvas(parent, width=1, height=height, bg=CARD_BG, highlightthickness=0)
+        self.color, self.h = color, height
+        self.last = (None, None)
+        self.c.bind("<Configure>", lambda _e: self.draw(*self.last))
+
+    def draw(self, values, top: float | None = None) -> None:
+        self.last = (values, top)
+        self.w = max(self.c.winfo_width(), 20)
+        self.c.delete("all")
+        pts = [v for v in (values or []) if isinstance(v, (int, float))]
+        if len(pts) < 2:
+            return
+        top = top or max(max(pts), 1e-9)
+        step = self.w / (len(pts) - 1)
+        xy = []
+        for i, v in enumerate(pts):
+            xy += [i * step, self.h - 2 - (self.h - 4) * min(max(v / top, 0), 1)]
+        self.c.create_polygon(0, self.h, *xy, self.w, self.h, fill=blend(self.color), outline="")
+        self.c.create_line(*xy, fill=self.color, width=1.5)
+
+
+class StatsWindow:
+    """A server's monitor: what it's doing, speed, hardware, context, and its recent requests.
+    Strata servers report all of it (/metrics); for llama-server it shows what /slots tells, and the hardware
+    from a Strata server if one is running (Strata's readings are for the whole computer)."""
+
+    CARDS = [("speed", "Speed", GREEN), ("gpu", "GPU load", GREEN), ("vram", "VRAM", GREEN), ("temp", "GPU temp", YELLOW),
+             ("power", "Power", GREEN), ("pcie", "PCIe", BLUE), ("cpu", "CPU", GREEN), ("disk", "Disk read", BLUE)]
+    STATES = [("idle", "Idle", DIM), ("reading", "Reading", BLUE), ("generating", "Generating", GREEN),
+              ("queued", "Queued", YELLOW), ("unloaded", "Unloaded", DIM), ("offline", "Offline", RED)]
+
+    def __init__(self, meter: "Meter", url: str):
+        self.m, self.url = meter, url
+        self.all_requests: list | None = None  # "Show all": every request Strata keeps, fetched now and then
+        self._fetching = False
+        self._fetched_at = 0.0
+        self.win = w = new_window(meter, f"stats {port_of(url)}")
+        w.resizable(True, True)
+        w.protocol("WM_DELETE_WINDOW", self.close)
+        w.bind("<Escape>", lambda _e: self.close())
+
+        # what it's doing
+        head = tk.Frame(w, bg=CARD_BG, padx=14, pady=10, highlightthickness=1, highlightbackground=SEP)
+        head.grid(row=0, column=0, columnspan=4, sticky="we")
+        head.columnconfigure(1, weight=1)
+        self.title = tk.Label(head, text="", bg=CARD_BG, fg=FG, font=FONT_MID)
+        self.title.grid(row=0, column=0, sticky="w")
+        pills = tk.Frame(head, bg=CARD_BG)
+        pills.grid(row=0, column=1, sticky="w", padx=(14, 0))
+        self.pills = {}
+        for key, text, color in self.STATES:
+            lab = tk.Label(pills, text=f"● {text}", bg=CARD_BG, fg=SEP, font=FONT_SMALL, padx=8, pady=1)
+            lab.pack(side="left", padx=(0, 4))
+            self.pills[key] = (lab, color)
+        self.phase = tk.Label(head, text="", bg=CARD_BG, fg=FG, font=FONT_DIM)
+        self.phase.grid(row=1, column=0, sticky="w", pady=(8, 2))
+        self.phase_right = tk.Label(head, text="", bg=CARD_BG, fg=DIM, font=FONT_DIM)
+        self.phase_right.grid(row=1, column=1, columnspan=2, sticky="e", pady=(8, 2))
+        self.progress = tk.Canvas(head, width=1, height=6, bg=CARD_BG, highlightthickness=0)
+        self.progress.grid(row=2, column=0, columnspan=3, sticky="we")
+
+        # the eight cards
+        self.cards = {}
+        for i, (key, title, color) in enumerate(self.CARDS):
+            f = tk.Frame(w, bg=CARD_BG, padx=14, pady=10, highlightthickness=1, highlightbackground=SEP)
+            f.grid(row=1 + i // 4, column=i % 4, sticky="nsew", padx=(0 if i % 4 == 0 else 8, 0), pady=(8, 0))
+            tk.Label(f, text=title, bg=CARD_BG, fg=DIM, font=FONT_SMALL).grid(row=0, column=0, columnspan=2, sticky="w")
+            big = tk.Frame(f, bg=CARD_BG)
+            big.grid(row=1, column=0, columnspan=2, sticky="we")
+            value = tk.Label(big, text="—", bg=CARD_BG, fg=FG, font=FONT_BIG)
+            value.pack(side="left")
+            unit = tk.Label(big, text="", bg=CARD_BG, fg=DIM, font=FONT_SMALL)
+            unit.pack(side="left", anchor="s", pady=(0, 7), padx=(2, 0))
+            value2 = tk.Label(big, text="", bg=CARD_BG, fg=FG, font=FONT_BIG)
+            unit2 = tk.Label(big, text="", bg=CARD_BG, fg=DIM, font=FONT_SMALL)
+            if key == "speed":  # decode now and the prompt reading speed, side by side
+                unit2.pack(side="right", anchor="s", pady=(0, 7), padx=(2, 0))
+                value2.pack(side="right")
+            sub = tk.Label(f, text="", bg=CARD_BG, fg=DIM, font=FONT_SMALL, anchor="w")
+            sub.grid(row=2, column=0, sticky="w")
+            sub2 = tk.Label(f, text="", bg=CARD_BG, fg=DIM, font=FONT_SMALL, anchor="e")
+            sub2.grid(row=2, column=1, sticky="e")
+            f.columnconfigure(0, weight=1)
+            spark = Spark(f, color)
+            spark.c.grid(row=3, column=0, columnspan=2, sticky="we", pady=(8, 0))
+            self.cards[key] = {"value": value, "unit": unit, "value2": value2, "unit2": unit2, "sub": sub, "sub2": sub2,
+                               "spark": spark}
+        for col in range(4):
+            w.columnconfigure(col, weight=1, uniform="card")
+
+        # context and memory
+        left = tk.Frame(w, bg=CARD_BG, padx=14, pady=10, highlightthickness=1, highlightbackground=SEP)
+        left.grid(row=3, column=0, sticky="nsew", pady=(8, 0))
+        tk.Label(left, text="Context fill", bg=CARD_BG, fg=FG, font=FONT_MID).pack(anchor="w")
+        self.gauge = tk.Canvas(left, width=170, height=145, bg=CARD_BG, highlightthickness=0)
+        self.gauge.pack(pady=(6, 4))
+        self.meters = {}
+        for key, title, color in (("experts", "Experts in VRAM", GREEN), ("ram", "System RAM", GREEN),
+                                  ("drafts", "Drafts accepted", BLUE), ("gputemp", "GPU temperature", YELLOW)):
+            row = tk.Frame(left, bg=CARD_BG)
+            row.pack(fill="x", pady=(6, 0))
+            tk.Label(row, text=title, bg=CARD_BG, fg=FG, font=FONT_SMALL).pack(side="left")
+            val = tk.Label(row, text="—", bg=CARD_BG, fg=DIM, font=FONT_SMALL)
+            val.pack(side="right")
+            bar = tk.Canvas(left, width=1, height=6, bg=CARD_BG, highlightthickness=0)
+            bar.pack(fill="x", pady=(3, 0))
+            self.meters[key] = (val, bar, color)
+
+        # recent requests
+        right = tk.Frame(w, bg=CARD_BG, padx=14, pady=10, highlightthickness=1, highlightbackground=SEP)
+        right.grid(row=3, column=1, columnspan=3, sticky="nsew", padx=(8, 0), pady=(8, 0))
+        top = tk.Frame(right, bg=CARD_BG)
+        top.pack(fill="x")
+        tk.Label(top, text="Recent requests", bg=CARD_BG, fg=FG, font=FONT_MID).pack(side="left")
+        self.show_all = styled_button(top, "Show all", self.toggle_all)
+        self.show_all.config(font=FONT_SMALL, padx=10)
+        self.show_all.pack(side="right")
+        self.totals = tk.Label(right, text="", bg=CARD_BG, fg=DIM, font=FONT_SMALL, anchor="w")
+        self.totals.pack(fill="x", pady=(2, 6))
+        style = ttk.Style(w)
+        style.theme_use("clam")
+        style.configure("QTS.Treeview", background=CARD_BG, fieldbackground=CARD_BG, foreground=FG, borderwidth=0,
+                        rowheight=24, font=FONT_SMALL)
+        style.map("QTS.Treeview", background=[("selected", SEP)], foreground=[("selected", FG)])
+        style.layout("QTS.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+        style.configure("QTS.Treeview.Heading", background=CARD_BG, foreground=DIM, borderwidth=0, relief="flat",
+                        font=FONT_SMALL)
+        style.map("QTS.Treeview.Heading", background=[("active", CARD_BG)])
+        cols = [("time", "Time", 86, "w"), ("status", "Status", 92, "w"), ("prompt", "Prompt", 74, "e"),
+                ("reused", "Reused", 74, "e"), ("output", "Output", 62, "e"), ("tps", "Tok/s", 58, "e"),
+                ("hit", "VRAM hit rate", 140, "e"), ("dur", "Duration", 70, "e")]
+        box = tk.Frame(right, bg=CARD_BG)
+        box.pack(fill="both", expand=True)
+        self.table = t = ttk.Treeview(box, columns=[c[0] for c in cols], show="headings", height=9, style="QTS.Treeview",
+                                      selectmode="none")
+        for key, text, width, anchor in cols:
+            t.heading(key, text=text, anchor=anchor)
+            t.column(key, width=width, minwidth=40, stretch=key == "hit", anchor=anchor)
+        for word, color in {"warn": YELLOW, "bad": RED}.items():
+            t.tag_configure(word, foreground=color)
+        style.configure("QTS.Vertical.TScrollbar", background=SEP, troughcolor=CARD_BG, bordercolor=CARD_BG,
+                        arrowcolor=DIM, lightcolor=SEP, darkcolor=SEP, gripcount=0)
+        style.map("QTS.Vertical.TScrollbar", background=[("active", DIM)])
+        ys = ttk.Scrollbar(box, orient="vertical", command=t.yview, style="QTS.Vertical.TScrollbar")
+        t.config(yscrollcommand=ys.set)
+        t.pack(side="left", fill="both", expand=True)
+        ys.pack(side="right", fill="y")
+        self.note = tk.Label(right, text="", bg=CARD_BG, fg=DIM, font=FONT_SMALL, anchor="w", justify="left")
+        self.note.pack(fill="x", pady=(4, 0))
+        w.rowconfigure(3, weight=1)
+
+        self._rows_shown: list = []
+        self.refresh()
+        show_window(w)
+
+    # ------------------------------------------------------------------
+    def alive(self) -> bool:
+        return window_alive(self.win)
+
+    def close(self) -> None:
+        self.m._stats.pop(self.url, None)
+        self.win.destroy()
+
+    def toggle_all(self) -> None:
+        if self.all_requests is None:
+            self.all_requests = []
+            self._fetched_at = 0.0
+        else:
+            self.all_requests = None
+        self.refresh(reschedule=False)
+
+    def _fetch_all(self) -> None:
+        """Every request Strata keeps (the table's Show all), read off the bar's thread."""
+        if self._fetching:
+            return
+        self._fetching = True
+
+        def work():
+            try:
+                reqs = (fetch_json(f"{self.url}/metrics?requests=all", 6) or {}).get("requests") or []
+            except Exception:  # noqa: BLE001
+                reqs = None
+
+            def done():
+                self._fetching = False
+                if reqs is not None and self.all_requests is not None:
+                    self.all_requests = reqs
+
+            self.m.commands.put(done)
+
+        self._fetched_at = time.monotonic()
+        threading.Thread(target=work, daemon=True).start()
+
+    def hardware(self, metrics: dict | None) -> tuple[dict, dict, dict]:
+        """This server's hardware readings, else those of any running Strata server (they're for the whole PC)."""
+        if metrics and metrics.get("hardware"):
+            return metrics["hardware"], metrics.get("hardware_static") or {}, metrics.get("history") or {}
+        for p in self.m.pollers.values():
+            other, _ = p.details()
+            if other and other.get("hardware"):
+                return other["hardware"], other.get("hardware_static") or {}, other.get("history") or {}
+        return {}, {}, {}
+
+    # ------------------------------------------------------------------
+    def refresh(self, reschedule: bool = True) -> None:
+        if not self.alive():
+            return
+        try:
+            self._refresh()
+        except Exception:  # noqa: BLE001 - keep the window updating
+            log.exception("error updating the stats window")
+        if reschedule:
+            self.win.after(1000, self.refresh)
+
+    def _refresh(self) -> None:
+        p = self.m.pollers.get(self.url)
+        s = p.snapshot() if p else None
+        metrics, slots = p.details() if p else (None, None)
+        strata = bool(s and s["kind"] == "strata" and metrics)
+        live = (metrics or {}).get("live") or {}
+        eng = (metrics or {}).get("engine") or {}
+        hw, static, hist = self.hardware(metrics)
+        name = self.m.display_name(self.url)
+        self.title.config(text=f"{name}  ·  {port_of(self.url)}")
+
+        # state
+        if not s or not s["up"]:
+            state = "offline"
+        elif strata:
+            state = live.get("state") or "idle"
+            if state == "idle" and live.get("queued"):
+                state = "queued"
+        else:
+            state = "generating" if s["busy"] else "idle"
+        for key, (lab, color) in self.pills.items():
+            on = key == state or (key == "queued" and live.get("queued"))
+            lab.config(fg=color if on else SEP, bg=blend(color, CARD_BG, 0.18) if on else CARD_BG)
+
+        frac, phase, right = 0.0, "", ""
+        if state == "reading":
+            read, total = live.get("prompt_read"), live.get("prompt_total") or live.get("prompt_tokens")
+            phase = "Reading the prompt"
+            if read is not None and total:
+                frac = read / total
+                right = f"{num(read)} / {num(total)} tokens"
+                if live.get("prefill_tok_s_mean"):
+                    right += f" · {num(live['prefill_tok_s_mean'])} tok/s"
+        elif state == "generating" and strata:
+            gen, cap = live.get("generated") or 0, live.get("max_tokens")
+            phase = (live.get("phase") or "writing").capitalize()  # thinking, answering, writing a tool call: <name>
+            frac = gen / cap if cap else 0.0
+            right = f"{num(gen)} tokens" + (f" · {live['tok_s']:.1f} tok/s" if live.get("tok_s") else "")
+        elif state == "generating":
+            phase, right = "Writing", f"{s['out_rate']:.1f} tok/s"
+        elif state == "unloaded":
+            phase = "The model isn't loaded"
+        elif state == "offline":
+            phase = "The server isn't running"
+        else:
+            phase = "Waiting for a request"
+        self.phase.config(text=phase)
+        self.phase_right.config(text=right)
+        self.bar(self.progress, frac, GREEN if state == "generating" else BLUE)
+
+        # cards
+        reqs = (metrics or {}).get("requests") or []
+        last = reqs[0] if reqs else {}
+        decode = live.get("tok_s") if state == "generating" else None
+        if decode is None:
+            decode = last.get("decode_tok_s") if strata else (s["out_rate"] if s and s["up"] else None)
+        prefill = live.get("prefill_tok_s_mean") if strata else (s["pp_rate"] if s and s["up"] else None)
+        if not prefill and last.get("prompt_read") and last.get("prompt_ms"):
+            prefill = last["prompt_read"] / (last["prompt_ms"] / 1000)
+        self.card("speed", num(decode, 1), "t/s", "decode now" if state == "generating" else "last reply",
+                  hist.get("tok_s"), value2=num(prefill), unit2="t/s",
+                  sub2="prefill this request" if state == "reading" else "prefill")
+        self.card("gpu", num(hw.get("gpu_util")), "%", static.get("gpu_name") or "", hist.get("gpu_util"), top=100)
+        used, total = hw.get("gpu_mem_used"), hw.get("gpu_mem_total")
+        experts = eng.get("expert_slots")
+        self.card("vram", num(used / 1e9, 1) if used else "—", f"/ {total / 1e9:.0f} GB" if total else "GB",
+                  f"{num(experts)} experts cached" if experts else "", hist.get("gpu_mem_used"), top=total)
+        self.card("temp", num(hw.get("gpu_temp")), "°C", "", hist.get("gpu_temp"), top=100)
+        limit = hw.get("gpu_power_limit")
+        self.card("power", num(hw.get("gpu_power")), "W", f"of {num(limit)} W limit" if limit else "",
+                  hist.get("gpu_power"), top=limit)
+        gen_, width = hw.get("gpu_pcie_gen"), hw.get("gpu_pcie_width")
+        rx = [v for v in (hist.get("gpu_pcie_rx_mb") or []) if isinstance(v, (int, float))]
+        self.card("pcie", f"Gen{gen_}" if gen_ else "—", f"x{width}" if width else "",
+                  f"to GPU {rx[-1]:,.0f} MB/s" if rx else "", hist.get("gpu_pcie_rx_mb"))
+        cores, threads = static.get("cores"), static.get("threads")
+        self.card("cpu", num(hw.get("cpu")), "%", f"{cores} cores · {threads} threads" if cores else "",
+                  hist.get("cpu"), top=100)
+        self.card("disk", num(hw.get("disk_read_mb"), 1), "MB/s",
+                  f"write {num(hw.get('disk_write_mb'), 1)} MB/s" if hw else "", hist.get("disk_read_mb"))
+
+        # context gauge
+        ctx = s["ctx"] if s else 0
+        filled = s["used"] if s else 0
+        if strata and not filled and last and last.get("gen") == eng.get("gen"):  # nothing seen running yet: the last request
+            filled = int(last.get("prompt_total") or last.get("prompt_tokens") or 0) + int(last.get("output_tokens") or 0)
+        self.draw_gauge(filled / ctx if ctx else 0.0, f"{fmt_k(filled)} / {fmt_ctx(ctx)}" if ctx else "—")
+
+        # memory bars
+        slots_n, experts_n, cache_mib = eng.get("expert_slots"), eng.get("experts"), eng.get("expert_cache_mib")
+        self.meter_row("experts", (slots_n / experts_n) if slots_n and experts_n else None,
+                       f"{num(slots_n)} · {cache_mib / 1024:.1f} GB" if slots_n and cache_mib else "—")
+        ram, ram_total = hw.get("ram_used"), hw.get("ram_total")
+        self.meter_row("ram", ram / ram_total if ram and ram_total else None,
+                       f"{ram / 1e9:.1f} / {ram_total / 1e9:.0f} GB" if ram and ram_total else "—")
+        tot = (metrics or {}).get("totals") or {}
+        offered, accepted = tot.get("drafts_offered"), tot.get("drafts_accepted")
+        self.meter_row("drafts", accepted / offered if offered else None,
+                       f"{accepted / offered:.0%} of {num(offered)}" if offered else "—")
+        temp = hw.get("gpu_temp")
+        self.meter_row("gputemp", temp / 100 if temp else None, f"{temp:.0f} °C" if temp else "—")
+
+        # requests
+        if self.all_requests is not None and strata and time.monotonic() - self._fetched_at > 5:
+            self._fetch_all()
+        rows = self.all_requests if self.all_requests else reqs
+        kept = (metrics or {}).get("requests_kept")
+        self.show_all.config(text=("Show recent" if self.all_requests is not None else
+                                   f"Show all ({kept})" if kept else "Show all"))
+        if strata:
+            self.show_all.pack(side="right")
+        else:
+            self.show_all.pack_forget()
+        if tot.get("requests"):
+            out_s = tot.get("decode_ms", 0) / 1000
+            self.totals.config(text=f"{num(tot['requests'])} requests · {num(tot.get('prompt_tokens'))} prompt tokens "
+                                    f"({num(tot.get('reused'))} from cache) · {num(tot.get('output_tokens'))} written"
+                                    + (f" at {tot['output_tokens'] / out_s:.1f} tok/s" if out_s else ""))
+        else:
+            self.totals.config(text="")
+        table = [self.request_row(r) for r in rows]
+        if table != self._rows_shown:
+            self._rows_shown = table
+            self.table.delete(*self.table.get_children())
+            for values, tag in table:
+                self.table.insert("", "end", values=values, tags=(tag,) if tag else ())
+        if not strata and s and s["up"]:
+            self.note.config(text="llama-server doesn't keep a list of requests: this table and the hardware "
+                                  "readings come from Strata servers." + (" Shown: a running Strata server's hardware."
+                                                                          if hw else ""))
+        elif strata and not rows:
+            self.note.config(text="No requests yet.")
+        else:
+            self.note.config(text="")
+
+    @staticmethod
+    def request_row(r: dict) -> tuple[tuple, str]:
+        word, color = FINISH_WORDS.get(r.get("finish") or "", ((r.get("finish") or "—").capitalize(), DIM))
+        hit, pcie = r.get("hit_rate"), r.get("pcie_share")
+        hit_text = (f"{hit:.1%}" if hit is not None else "—") + (f" +{pcie:.1%} PCIe" if pcie else "")
+        when = time.strftime("%I:%M:%S %p", time.localtime(r["time"])).lstrip("0") if r.get("time") else "—"
+        values = (when, word, num(r.get("prompt_total") or r.get("prompt_tokens")), num(r.get("reused")),
+                  num(r.get("output_tokens")), num(r.get("decode_tok_s"), 1), hit_text,
+                  f"{r['duration_s']:.1f} s" if isinstance(r.get("duration_s"), (int, float)) else "—")
+        return values, {YELLOW: "warn", RED: "bad"}.get(color, "")
+
+    # drawing ----------------------------------------------------------
+    def card(self, key, value, unit, sub, history, top=None, value2="", unit2="", sub2="") -> None:
+        c = self.cards[key]
+        c["value"].config(text=value)
+        c["unit"].config(text=unit)
+        c["value2"].config(text=value2)
+        c["unit2"].config(text=unit2)
+        c["sub"].config(text=sub)
+        c["sub2"].config(text=sub2)
+        c["spark"].draw(history, top)
+
+    @staticmethod
+    def bar(canvas: tk.Canvas, frac: float | None, color: str) -> None:
+        canvas.delete("all")
+        w, h = max(canvas.winfo_width(), 10), int(canvas["height"])
+        canvas.create_rectangle(0, 0, w, h, fill=BAR_BG, outline="")
+        if frac:
+            canvas.create_rectangle(0, 0, max(3, int(w * min(frac, 1.0))), h, fill=color, outline="")
+
+    def meter_row(self, key: str, frac: float | None, text: str) -> None:
+        val, bar, color = self.meters[key]
+        val.config(text=text)
+        self.bar(bar, frac, color)
+
+    def draw_gauge(self, frac: float, text: str) -> None:
+        g = self.gauge
+        g.delete("all")
+        x0, y0, x1, y1 = 25, 15, 145, 135
+        color = GREEN if frac < 0.6 else YELLOW if frac < 0.85 else RED
+        g.create_arc(x0, y0, x1, y1, start=-45, extent=270, style="arc", outline=BAR_BG, width=10)
+        if frac > 0:
+            g.create_arc(x0, y0, x1, y1, start=225, extent=-270 * min(frac, 1.0), style="arc", outline=color, width=10)
+        g.create_text(85, 70, text=f"{frac:.0%}", fill=FG, font=FONT_BIG)
+        g.create_text(85, 100, text=text, fill=DIM, font=FONT_SMALL)
+
+
 class Row:
     """One server's line on the bar. All rows share one grid, so their columns line up."""
 
@@ -2787,7 +3226,12 @@ class Row:
         self.ctx = tk.Label(f, text="-- / --", bg=BG, fg=DIM, font=FONT_DIM)
         self.bar = tk.Canvas(f, width=BAR_W, height=BAR_H, bg=BG, highlightthickness=0)
         self.btn = tk.Label(f, text="", bg=BG, fg=DIM, font=FONT_DIM, cursor="hand2", width=6, anchor="w")
-        self.re = tk.Label(f, text="", bg=BG, fg=DIM, font=FONT_DIM, cursor="hand2")
+        self.re = tk.Label(f, text="", bg=BG, fg=DIM, font=FONT_DIM, cursor="hand2", width=2, anchor="w")
+        self.st = tk.Canvas(f, width=13, height=12, bg=BG, highlightthickness=0)  # opens the stats window
+        self._st_on = False
+        self.st.bind("<Button-1>", lambda _e: (self.m.open_stats(self.url) if self._st_on else None, "break")[1])
+        self.st.bind("<Enter>", lambda _e: self.draw_stats_icon(FG))
+        self.st.bind("<Leave>", lambda _e: self.draw_stats_icon(DIM))
         self.re.bind("<Button-1>", self.restart_click)
         self.re.bind("<Enter>", lambda _e: self.re.config(fg=FG) if self._restart else None)
         self.re.bind("<Leave>", lambda _e: self.re.config(fg=self._re_fg))
@@ -2803,19 +3247,20 @@ class Row:
         self._armed_until = 0.0
         self.full_name = ""  # the name before the user's short name, for right-click -> Short name
         self.target: dict | None = None  # the launcher this row shows (whose short name right-click sets), if known
-        self.widgets = [self.dot, self.name, self.speed, self.total, self.pp, self.sep, self.ctx, self.bar, self.btn, self.re]
+        self.widgets = [self.dot, self.name, self.speed, self.total, self.pp, self.sep, self.ctx, self.bar, self.btn, self.re,
+                        self.st]
 
     def layout(self, row: int, compact: bool) -> None:
         self._compact = compact
         self._stats_shown = True
         for w in self.widgets:
             w.grid_forget()
-        cells = [(self.dot, "w"), (self.name, "w"), (self.speed, "e"), (self.re, "w"), (self.total, "w"),
+        cells = [(self.dot, "w"), (self.name, "w"), (self.speed, "e"), (self.re, "w"), (self.st, "w"), (self.total, "w"),
                  None if compact else (self.pp, "w"), (self.sep, "w"), (self.ctx, "e"), (self.bar, "w"), (self.btn, "w")]
         for col, cell in enumerate(cells):
             if cell:
                 w, sticky = cell
-                pad = (2, 4) if w is self.bar else (0, 6)
+                pad = (2, 4) if w is self.bar else (0, 2) if w is self.re else (0, 6)
                 w.grid(row=row, column=col, sticky=sticky, padx=pad, pady=1)
 
     def stats(self, show: bool) -> None:
@@ -2863,6 +3308,13 @@ class Row:
         self._re_armed_until = 0
         self.m.launchers.restart(self.url, self._restart)
         return "break"
+
+    def draw_stats_icon(self, color: str) -> None:
+        """The stats button: three rising bars, shown while the server is up."""
+        self.st.delete("all")
+        if self._st_on:
+            for i, h in enumerate((4, 7, 10)):
+                self.st.create_rectangle(1 + i * 4, 11 - h, 3 + i * 4, 11, fill=color, outline="")
 
     def set_button(self, action: str | None, text: str, color: str) -> None:
         self._action, self._btn_fg = action, color
@@ -2913,6 +3365,10 @@ class Row:
         self._re_fg = RED if armed else DIM
         self.re.config(text=("↻?" if armed else "↻") if self._restart else "", fg=self._re_fg,
                        cursor="hand2" if self._restart else "")
+        if self._st_on != s["up"]:
+            self._st_on = s["up"]
+            self.st.config(cursor="hand2" if s["up"] else "")
+            self.draw_stats_icon(DIM)
 
         if state == "restarting":
             self.dot.config(fg=YELLOW)
@@ -2968,6 +3424,9 @@ class Meter:
         self.row_widgets: dict[str, Row] = {}
         self.found: set[str] = set()  # running servers found automatically (not pinned)
         self._dialog: ServersDialog | None = None
+        self._stats: dict[str, "StatsWindow"] = {}  # open stats windows by server
+        self._room: dict[int, int] = {}  # the room kept in the bar's number columns (reserve_columns)
+        self._room_px: dict[int, int] = {}
         self._order: list[str] = []
         self._closing = False
         self._was_up: dict[str, bool] = {}
@@ -3025,7 +3484,7 @@ class Meter:
                 self.pollers[url] = Poller(url, self.cfg["total_resets"]).start()
                 row = Row(self, url)
                 for w in row.widgets:
-                    if w not in (row.btn, row.re):
+                    if w not in (row.btn, row.re, row.st):
                         self.bind_bar(w)
                 self.row_widgets[url] = row
         self._order = urls
@@ -3375,6 +3834,32 @@ class Meter:
             else:
                 lines.append(f"{label}: stopped")
         self.tray.set_status("\n".join(lines) or f"{APP_NAME}: no server running", any_busy)
+        self.reserve_columns()
+
+    def reserve_columns(self) -> None:
+        """Keeps room for the widest usual number in each column while a row is serving (COLUMN_ROOM)."""
+        serving = any(getattr(r, "_stats_shown", False) for r in self.row_widgets.values())
+        compact = bool(self.cfg["compact"])
+        if not self._room_px:  # measured on a label like the row's own (its padding included), plus the cell's 6 px
+            probe = tk.Label(self.rows)
+            for col, (text, f) in COLUMN_ROOM.items():
+                probe.config(text=text, font=f)
+                self._room_px[col] = probe.winfo_reqwidth() + 6
+            probe.destroy()
+        want = {col: px if serving and not (compact and col == 6) else 0 for col, px in self._room_px.items()}
+        if want != self._room:
+            self._room = want
+            for col, px in want.items():
+                self.rows.columnconfigure(col, minsize=px)
+
+    def open_stats(self, url: str) -> None:
+        win = self._stats.get(url)
+        if win is not None and win.alive():
+            win.win.deiconify()
+            win.win.lift()
+            win.win.focus_force()
+            return
+        self._stats[url] = StatsWindow(self, url)
 
 
 # --------------------------------------------------------------------------- main

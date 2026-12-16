@@ -23,6 +23,7 @@ With several servers, the rows line up:
 | **used / ctx** | context used by the latest request, out of the server's real context size (`n_ctx`) |
 | bar | context fill: green, yellow from 60%, red from 85% |
 | **↻** | restart the server with its launcher (after the status, while it runs) |
+| **stats** (three small bars) | open the server's stats window |
 | **▶ / ■** | start the server (needs a launcher), or stop it and free its RAM and VRAM |
 
 It works with any model llama-server or Strata runs, and any client: Claude Code, OpenCode, a chat UI, scripts. It reads the server directly, so nothing needs a plugin.
@@ -52,7 +53,19 @@ That writes `dist\QwenTokens.exe`.
 
 - **Drag** the bar anywhere; it remembers where you left it.
 - **Double-click** to toggle compact mode (hides ppts).
-- **Right-click** for the menu: start/stop each server, servers & launchers, find servers now, compact, always on top, **Start with Windows**, opacity, when the token total resets, hide bar, quit.
+- **Right-click** for the menu: servers & launchers, find servers now, compact, always on top, **Start with Windows**, opacity, when the token total resets, hide bar, quit.
+- The number columns keep room for their widest usual value, so the bar doesn't shift as the numbers change.
+
+### Stats window
+
+The three small bars after **↻** open a monitor for that server, updated every second:
+
+- what it's doing (idle, reading the prompt, thinking, answering, queued, unloaded) with a progress bar
+- speed (decode and prompt reading), GPU load, VRAM and experts cached, GPU temperature, power, PCIe link, CPU and disk, each with a minute of history
+- context fill, experts in VRAM, system RAM, how many draft tokens were accepted
+- the recent requests: prompt, tokens reused from cache, output, tok/s, the VRAM hit rate and how long each took. **Show all** lists every request Strata keeps.
+
+Strata servers report all of it. For llama-server the window shows speed and context; the hardware readings come from a Strata server if one is running, since they're for the whole computer.
 
 ### Start and stop
 
