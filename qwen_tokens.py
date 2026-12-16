@@ -498,7 +498,7 @@ def strata_launchers() -> list[dict]:
         out.append({
             "name": f"{short_model(prof.get('model_name') or fn[:-5])} (Strata)",
             "command": f'"{python}" -m serve.server --engine strata --config "{path}" '
-                       f"--host 127.0.0.1 --port {port} --parallel 1",
+                       f"--host 127.0.0.1 --port {port} --parallel 2",  # two requests at once (engine --batch 2)
             "cwd": control,
         })
     return out
