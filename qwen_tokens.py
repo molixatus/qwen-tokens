@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+from tkinter import font as tkfont
 from tkinter import ttk
 import urllib.error
 import urllib.request
@@ -70,8 +71,12 @@ FONT_DIM = ("Segoe UI", 10)
 FONT_SMALL = ("Segoe UI", 9)
 # the widest each number column of the bar usually gets (grid column: text, font): that room is kept while a row
 # is serving, so numbers that gain or lose a digit don't resize the columns and shake the bar
-COLUMN_ROOM = {2: ("888.8 tok/s", FONT), 5: ("· 888.8K tok", FONT_DIM), 6: ("· 8888 ppts", FONT_DIM),
-               8: ("888.8K / 888K", FONT_DIM)}
+COLUMN_ROOM = {2: ("888.8 tok/s", "main"), 5: ("· 888.8K tok", "dim"), 6: ("· 8888 ppts", "dim"),
+               8: ("888.8K / 888K", "dim")}
+# the bar's own fonts, which zoom with it (Meter.fonts): name -> the FONT* it starts from
+BAR_FONTS = {"main": FONT, "dim": FONT_DIM, "small": FONT_SMALL}
+SCALE_MIN, SCALE_MAX = 0.7, 2.5  # how far the bar zooms (drag its right edge, or Ctrl + mouse wheel)
+EDGE_PX = 8  # the strip at the bar's right edge that resizes instead of moving it
 
 
 # --------------------------------------------------------------------------- config
@@ -83,6 +88,7 @@ DEFAULTS = {
     "x": None,
     "y": None,
     "compact": False,
+    "scale": 1.0,  # the bar's zoom (1.0 = 100%)
     "opacity": 0.95,
     "topmost": True,
     "visible": True,
@@ -106,6 +112,10 @@ def load_config() -> dict:
     cfg["servers"] = list(dict.fromkeys(u for u in (normalize_url(s) for s in cfg.get("servers") or []) if u))
     if cfg.get("total_resets") not in ("chat", "request", "manual"):
         cfg["total_resets"] = "chat"
+    try:
+        cfg["scale"] = min(SCALE_MAX, max(SCALE_MIN, float(cfg.get("scale") or 1.0)))
+    except (TypeError, ValueError):
+        cfg["scale"] = 1.0
     cfg["launchers"] = [lch for lch in cfg.get("launchers") or [] if isinstance(lch, dict) and lch.get("command")]
     names = cfg.get("short_names")
     cfg["short_names"] = {str(k): str(v) for k, v in names.items() if v} if isinstance(names, dict) else {}
@@ -3217,22 +3227,23 @@ class Row:
         self.m = meter
         self.url = url
         f = meter.rows
-        self.dot = tk.Label(f, text="●", bg=BG, fg=DIM, font=FONT_DIM)
-        self.name = tk.Label(f, text="", bg=BG, fg=DIM, font=FONT_SMALL)
-        self.speed = tk.Label(f, text="-- tok/s", bg=BG, fg=DIM, font=FONT)
-        self.total = tk.Label(f, text="· 0 tok", bg=BG, fg=DIM, font=FONT_DIM)
-        self.pp = tk.Label(f, text="· -- ppts", bg=BG, fg=DIM, font=FONT_DIM)
-        self.sep = tk.Label(f, text="|", bg=BG, fg=SEP, font=FONT_DIM)
-        self.ctx = tk.Label(f, text="-- / --", bg=BG, fg=DIM, font=FONT_DIM)
-        self.bar = tk.Canvas(f, width=BAR_W, height=BAR_H, bg=BG, highlightthickness=0)
-        self.btn = tk.Label(f, text="", bg=BG, fg=DIM, font=FONT_DIM, cursor="hand2", width=6, anchor="w")
-        self.re = tk.Label(f, text="", bg=BG, fg=DIM, font=FONT_DIM, cursor="hand2", width=2, anchor="w")
-        self.st = tk.Canvas(f, width=13, height=12, bg=BG, highlightthickness=0)  # opens the stats window
+        fo = meter.fonts  # the bar's zooming fonts
+        self.dot = tk.Label(f, text="●", bg=BG, fg=DIM, font=fo["dim"])
+        self.name = tk.Label(f, text="", bg=BG, fg=DIM, font=fo["small"])
+        self.speed = tk.Label(f, text="-- tok/s", bg=BG, fg=DIM, font=fo["main"])
+        self.total = tk.Label(f, text="· 0 tok", bg=BG, fg=DIM, font=fo["dim"])
+        self.pp = tk.Label(f, text="· -- ppts", bg=BG, fg=DIM, font=fo["dim"])
+        self.sep = tk.Label(f, text="|", bg=BG, fg=SEP, font=fo["dim"])
+        self.ctx = tk.Label(f, text="-- / --", bg=BG, fg=DIM, font=fo["dim"])
+        self.bar = tk.Canvas(f, width=meter.px(BAR_W), height=meter.px(BAR_H), bg=BG, highlightthickness=0)
+        self.btn = tk.Label(f, text="", bg=BG, fg=DIM, font=fo["dim"], cursor="hand2", width=6, anchor="w")
+        self.re = tk.Label(f, text="", bg=BG, fg=DIM, font=fo["dim"], cursor="hand2", width=2, anchor="w")
+        self.st = tk.Canvas(f, width=meter.px(13), height=meter.px(12), bg=BG, highlightthickness=0)  # opens the stats window
         self._st_on = False
         self.st.bind("<Button-1>", lambda _e: (self.m.open_stats(self.url) if self._st_on else None, "break")[1])
         self.st.bind("<Enter>", lambda _e: self.draw_stats_icon(FG))
         self.st.bind("<Leave>", lambda _e: self.draw_stats_icon(DIM))
-        self.ul = tk.Label(f, text="", bg=BG, fg=DIM, font=FONT_DIM, width=2, anchor="w")  # ⏏ unloads a Strata model
+        self.ul = tk.Label(f, text="", bg=BG, fg=DIM, font=fo["dim"], width=2, anchor="w")  # ⏏ unloads a Strata model
         self._unload_on = False
         self.ul.bind("<Button-1>", lambda _e: (self.m.launchers.strata(self.url, "unload") if self._unload_on else None,
                                                "break")[1])
@@ -3264,11 +3275,18 @@ class Row:
         cells = [(self.dot, "w"), (self.name, "w"), (self.speed, "e"), (self.re, "w"), (self.st, "w"), (self.total, "w"),
                  None if compact else (self.pp, "w"), (self.sep, "w"), (self.ctx, "e"), (self.bar, "w"), (self.btn, "w"),
                  (self.ul, "w")]
+        px = self.m.px
         for col, cell in enumerate(cells):
             if cell:
                 w, sticky = cell
-                pad = (2, 4) if w is self.bar else (0, 2) if w in (self.re, self.ul) else (0, 6)
-                w.grid(row=row, column=col, sticky=sticky, padx=pad, pady=1)
+                a, b = (2, 4) if w is self.bar else (0, 2) if w in (self.re, self.ul) else (0, 6)
+                w.grid(row=row, column=col, sticky=sticky, padx=(px(a), px(b)), pady=px(1))
+
+    def rescale(self) -> None:
+        """The pixel-sized parts after a zoom (the fonts follow by themselves)."""
+        self.bar.config(width=self.m.px(BAR_W), height=self.m.px(BAR_H))
+        self.st.config(width=self.m.px(13), height=self.m.px(12))
+        self.draw_stats_icon(DIM)
 
     def stats(self, show: bool) -> None:
         """The token, context and bar columns: hidden on a row that isn't serving, so it takes no room."""
@@ -3320,8 +3338,10 @@ class Row:
         """The stats button: three rising bars, shown while the server is up."""
         self.st.delete("all")
         if self._st_on:
+            k = self.m.scale
             for i, h in enumerate((4, 7, 10)):
-                self.st.create_rectangle(1 + i * 4, 11 - h, 3 + i * 4, 11, fill=color, outline="")
+                self.st.create_rectangle(round((1 + i * 4) * k), round((11 - h) * k), round((3 + i * 4) * k), round(11 * k),
+                                         fill=color, outline="")
 
     def set_button(self, action: str | None, text: str, color: str) -> None:
         self._action, self._btn_fg = action, color
@@ -3419,9 +3439,10 @@ class Row:
         self.ctx.config(text=f"{fmt_k(s['used'])} / {fmt_ctx(s['ctx'])}" if s["ctx"] else "-- / --", fg=live)
         frac = min(1.0, s["used"] / s["ctx"]) if s["ctx"] else 0.0
         color = GREEN if frac < 0.6 else YELLOW if frac < 0.85 else RED
-        self.bar.create_rectangle(0, 0, BAR_W, BAR_H, fill=BAR_BG, outline="")
+        bw, bh = self.m.px(BAR_W), self.m.px(BAR_H)
+        self.bar.create_rectangle(0, 0, bw, bh, fill=BAR_BG, outline="")
         if frac > 0:
-            self.bar.create_rectangle(0, 0, max(2, int(BAR_W * frac)), BAR_H, fill=color, outline="")
+            self.bar.create_rectangle(0, 0, max(2, int(bw * frac)), bh, fill=color, outline="")
 
 
 # --------------------------------------------------------------------------- window
@@ -3452,9 +3473,16 @@ class Meter:
         self.root.configure(bg=BG)
         self.root.attributes("-topmost", bool(cfg["topmost"]))
         self.root.attributes("-alpha", float(cfg["opacity"]))
-        self.rows = tk.Frame(self.root, bg=BG, padx=10, pady=5)
+        # the bar zooms as a whole: its own named fonts (in pixels, for fine steps) and every pixel size times self.scale
+        self.scale = float(cfg["scale"])
+        self._resize: tuple[int, float, int] | None = None  # (pointer x, scale, bar width) when an edge drag began
+        dpi = self.root.winfo_fpixels("1i")
+        self._font_px = {k: pt * dpi / 72 for k, (_fam, pt) in BAR_FONTS.items()}
+        self.fonts = {k: tkfont.Font(self.root, family=fam, size=-max(6, round(self._font_px[k] * self.scale)))
+                      for k, (fam, _pt) in BAR_FONTS.items()}
+        self.rows = tk.Frame(self.root, bg=BG, padx=self.px(10), pady=self.px(5))
         self.rows.pack()
-        self.empty = tk.Label(self.rows, text="● No llama-server running", bg=BG, fg=DIM, font=FONT_DIM)
+        self.empty = tk.Label(self.rows, text="● No llama-server running", bg=BG, fg=DIM, font=self.fonts["dim"])
 
         self.topmost_var = tk.BooleanVar(value=bool(cfg["topmost"]))
         self.compact_var = tk.BooleanVar(value=bool(cfg["compact"]))
@@ -3640,9 +3668,53 @@ class Meter:
     def bind_bar(self, w) -> None:
         w.bind("<ButtonPress-1>", self.start_drag)
         w.bind("<B1-Motion>", self.drag)
-        w.bind("<ButtonRelease-1>", lambda _e: self.save())
-        w.bind("<Double-Button-1>", lambda _e: self.toggle_compact(flip=True))
+        w.bind("<ButtonRelease-1>", self.end_drag)
+        w.bind("<Double-Button-1>", self.double_click)
         w.bind("<Button-3>", self.popup)
+        w.bind("<Motion>", self.edge_cursor)
+        w.bind("<Leave>", lambda _e: self._resize is None and self.set_cursor(""), add="+")
+        w.bind("<Control-MouseWheel>", lambda e: self.zoom(self.scale * (1.1 if e.delta > 0 else 1 / 1.1)))
+
+    # size -----------------------------------------------------------------
+    def px(self, n: float) -> int:
+        """A pixel size of the bar at its zoom."""
+        return max(1, round(n * self.scale)) if n else 0
+
+    def zoom(self, scale: float, save: bool = True) -> None:
+        """Zooms the whole bar: fonts, gaps, the context bar and the icons, so the columns stay as they were."""
+        scale = round(min(SCALE_MAX, max(SCALE_MIN, scale)), 3)
+        if abs(scale - self.scale) < 0.005:
+            return
+        self.scale = self.cfg["scale"] = scale
+        for k, f in self.fonts.items():
+            f.configure(size=-max(6, round(self._font_px[k] * scale)))
+        self.rows.config(padx=self.px(10), pady=self.px(5))
+        self._room, self._room_px = {}, {}  # the kept column room is measured again in the new size
+        for row in self.row_widgets.values():
+            row.rescale()
+        self.relayout()
+        self.reserve_columns()
+        if save:
+            self.save()
+
+    def near_edge(self, e) -> bool:
+        """Is the pointer on the strip at the bar's right edge (the resize handle)?"""
+        return e.x_root >= self.root.winfo_rootx() + self.root.winfo_width() - EDGE_PX
+
+    def set_cursor(self, cursor: str) -> None:
+        for w in (self.root, self.rows):
+            if w.cget("cursor") != cursor:
+                w.config(cursor=cursor)
+
+    def edge_cursor(self, e) -> None:
+        if self._resize is None:
+            self.set_cursor("sb_h_double_arrow" if self.near_edge(e) else "")
+
+    def double_click(self, e) -> None:
+        if self.near_edge(e):
+            self.zoom(1.0)  # the edge: back to 100%
+        else:
+            self.toggle_compact(flip=True)
 
     # menu -----------------------------------------------------------------
     def popup(self, e) -> str:
@@ -3664,6 +3736,14 @@ class Meter:
         for v in (1.0, 0.95, 0.85, 0.75, 0.6):
             op.add_radiobutton(label=f"{int(v * 100)}%", value=v, variable=self.opacity_var, command=self.set_opacity)
         m.add_cascade(label="Opacity", menu=op)
+        sz = tk.Menu(m, tearoff=0)
+        size_var = tk.DoubleVar(value=round(self.scale, 2))
+        self._size_var = size_var  # (kept: a menu variable that is collected unchecks its items)
+        for v in (0.8, 1.0, 1.25, 1.5, 2.0):
+            sz.add_radiobutton(label=f"{int(v * 100)}%", value=v, variable=size_var, command=lambda v=v: self.zoom(v))
+        sz.add_separator()
+        sz.add_command(label=f"Now {self.scale:.0%}: drag the bar's right edge or Ctrl + scroll", state="disabled")
+        m.add_cascade(label="Size", menu=sz)
         rs = tk.Menu(m, tearoff=0)
         self.reset_var.set(self.cfg["total_resets"])
         for value, label in (("chat", "When a new chat starts"), ("request", "Every request (each agent step)"),
@@ -3789,12 +3869,29 @@ class Meter:
         save_config(self.cfg)
 
     def start_drag(self, e) -> None:
+        if self.near_edge(e):  # the right edge resizes: the left edge stays put and the bar zooms to the pointer
+            self._resize = (e.x_root, self.scale, max(1, self.root.winfo_width()))
+            self._dx = self._dy = None
+            return
         self._dx, self._dy = e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y()
 
     def drag(self, e) -> None:
+        if self._resize is not None:
+            x0, s0, w0 = self._resize
+            want = w0 + (e.x_root - x0)  # the width the pointer asks for; the zoom that gives it
+            target = s0 * want / w0
+            if abs(target - self.scale) >= 0.03:  # in steps, so a drag doesn't re-lay the bar on every pixel
+                self.zoom(target, save=False)
+            return
         if self._dx is None:  # the press landed on a button, not the bar
             return
         self.root.geometry(f"+{e.x_root - self._dx}+{e.y_root - self._dy}")
+
+    def end_drag(self, _e=None) -> None:
+        if self._resize is not None:
+            self._resize = None
+            self.set_cursor("")
+        self.save()
 
     # drawing --------------------------------------------------------------
     def tick(self) -> None:
@@ -3853,8 +3950,8 @@ class Meter:
         if not self._room_px:  # measured on a label like the row's own (its padding included), plus the cell's 6 px
             probe = tk.Label(self.rows)
             for col, (text, f) in COLUMN_ROOM.items():
-                probe.config(text=text, font=f)
-                self._room_px[col] = probe.winfo_reqwidth() + 6
+                probe.config(text=text, font=self.fonts[f])
+                self._room_px[col] = probe.winfo_reqwidth() + self.px(6)
             probe.destroy()
         want = {col: px if serving and not (compact and col == 6) else 0 for col, px in self._room_px.items()}
         if want != self._room:
