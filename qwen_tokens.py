@@ -3243,12 +3243,14 @@ class Row:
         self.st.bind("<Button-1>", lambda _e: (self.m.open_stats(self.url) if self._st_on else None, "break")[1])
         self.st.bind("<Enter>", lambda _e: self.draw_stats_icon(FG))
         self.st.bind("<Leave>", lambda _e: self.draw_stats_icon(DIM))
-        self.ul = tk.Label(f, text="", bg=BG, fg=DIM, font=fo["dim"], width=2, anchor="w")  # ⏏ unloads a Strata model
-        self._unload_on = False
-        self.ul.bind("<Button-1>", lambda _e: (self.m.launchers.strata(self.url, "unload") if self._unload_on else None,
-                                               "break")[1])
-        self.ul.bind("<Enter>", lambda _e: self.ul.config(fg=FG) if self._unload_on else None)
-        self.ul.bind("<Leave>", lambda _e: self.ul.config(fg=DIM))
+        # the Strata button after ▶/■: ⏏ unloads a loaded model; on an unloaded server, ■ stops it (a second click within 3 s)
+        self.ul = tk.Label(f, text="", bg=BG, fg=DIM, font=fo["dim"], width=2, anchor="w")
+        self._ul_action: str | None = None  # "unload" | "stop" | None
+        self._ul_fg = DIM
+        self._ul_armed_until = 0.0
+        self.ul.bind("<Button-1>", self.ul_click)
+        self.ul.bind("<Enter>", lambda _e: self.ul.config(fg=FG) if self._ul_action else None)
+        self.ul.bind("<Leave>", lambda _e: self.ul.config(fg=self._ul_fg))
         self.re.bind("<Button-1>", self.restart_click)
         self.re.bind("<Enter>", lambda _e: self.re.config(fg=FG) if self._restart else None)
         self.re.bind("<Leave>", lambda _e: self.re.config(fg=self._re_fg))
@@ -3323,6 +3325,17 @@ class Row:
                 self.m.launchers.restart(self.url, lch)
         return "break"  # don't start a drag
 
+    def ul_click(self, _e=None) -> str:
+        if self._ul_action == "unload":
+            self.m.launchers.strata(self.url, "unload")
+        elif self._ul_action == "stop":
+            if time.monotonic() < self._ul_armed_until:
+                self._ul_armed_until = 0
+                self.m.launchers.stop(self.url)
+            else:
+                self._ul_armed_until = time.monotonic() + 3
+        return "break"  # don't start a drag
+
     def restart_click(self, _e=None) -> str:
         """↻: restarts the server with its launcher. A loaded model is in use, so that takes a second click."""
         if not self._restart:
@@ -3392,9 +3405,16 @@ class Row:
         self._re_fg = RED if armed else DIM
         self.re.config(text=("↻?" if armed else "↻") if self._restart else "", fg=self._re_fg,
                        cursor="hand2" if self._restart else "")
-        # ⏏ unload: a loaded Strata model; the server keeps running and loads it again on the next request or ▶
-        self._unload_on = bool(strata and s["up"] and s["loaded"] and not state)
-        self.ul.config(text="⏏" if self._unload_on else "", cursor="hand2" if self._unload_on else "")
+        # ⏏ unload: a loaded Strata model; the server keeps running and loads it again on the next request or ▶.
+        # ■ stop: an unloaded Strata server on this computer (unloaded still answers requests, which load it again)
+        if strata and s["up"] and not state and s["loaded"]:
+            self._ul_action, text, self._ul_fg = "unload", "⏏", DIM
+        elif strata and s["up"] and not state and is_local(self.url):
+            armed = time.monotonic() < self._ul_armed_until
+            self._ul_action, text, self._ul_fg = "stop", "■?" if armed else "■", RED if armed else DIM
+        else:
+            self._ul_action, text, self._ul_fg = None, "", DIM
+        self.ul.config(text=text, fg=self._ul_fg, cursor="hand2" if self._ul_action else "")
         if self._st_on != s["up"]:
             self._st_on = s["up"]
             self.st.config(cursor="hand2" if s["up"] else "")

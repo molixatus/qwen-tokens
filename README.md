@@ -26,6 +26,7 @@ With several servers, the rows line up:
 | **stats** (three small bars) | open the server's stats window |
 | **▶ / ■** | start the server (needs a launcher), or stop it and free its RAM and VRAM |
 | **⏏** | Strata: unload the model to free the GPU; the server keeps running (shown while a model is loaded) |
+| **■** after **▶** | Strata: stop an unloaded server (an unloaded server still answers, and a request loads it again); click twice |
 
 It works with any model llama-server or Strata runs, and any client: Claude Code, OpenCode, a chat UI, scripts. It reads the server directly, so nothing needs a plugin.
 
