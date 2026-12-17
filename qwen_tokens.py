@@ -783,8 +783,8 @@ class Launchers:
         if self.state.get(url):
             return
         p = self.m.pollers.get(url)
-        if p and p.snapshot()["kind"] == "strata":
-            self.strata(url, "unload")
+        if p and p.snapshot()["kind"] == "strata" and not is_local(url):
+            self.strata(url, "unload")  # another machine's server: give its GPU back, it can't be ended from here
             return
         lch = self.for_url(url)
         name = (lch.get("name") if lch else "") or self.m.display_name(url)
@@ -3232,6 +3232,12 @@ class Row:
         self.st.bind("<Button-1>", lambda _e: (self.m.open_stats(self.url) if self._st_on else None, "break")[1])
         self.st.bind("<Enter>", lambda _e: self.draw_stats_icon(FG))
         self.st.bind("<Leave>", lambda _e: self.draw_stats_icon(DIM))
+        self.ul = tk.Label(f, text="", bg=BG, fg=DIM, font=FONT_DIM, width=2, anchor="w")  # ⏏ unloads a Strata model
+        self._unload_on = False
+        self.ul.bind("<Button-1>", lambda _e: (self.m.launchers.strata(self.url, "unload") if self._unload_on else None,
+                                               "break")[1])
+        self.ul.bind("<Enter>", lambda _e: self.ul.config(fg=FG) if self._unload_on else None)
+        self.ul.bind("<Leave>", lambda _e: self.ul.config(fg=DIM))
         self.re.bind("<Button-1>", self.restart_click)
         self.re.bind("<Enter>", lambda _e: self.re.config(fg=FG) if self._restart else None)
         self.re.bind("<Leave>", lambda _e: self.re.config(fg=self._re_fg))
@@ -3248,7 +3254,7 @@ class Row:
         self.full_name = ""  # the name before the user's short name, for right-click -> Short name
         self.target: dict | None = None  # the launcher this row shows (whose short name right-click sets), if known
         self.widgets = [self.dot, self.name, self.speed, self.total, self.pp, self.sep, self.ctx, self.bar, self.btn, self.re,
-                        self.st]
+                        self.st, self.ul]
 
     def layout(self, row: int, compact: bool) -> None:
         self._compact = compact
@@ -3256,11 +3262,12 @@ class Row:
         for w in self.widgets:
             w.grid_forget()
         cells = [(self.dot, "w"), (self.name, "w"), (self.speed, "e"), (self.re, "w"), (self.st, "w"), (self.total, "w"),
-                 None if compact else (self.pp, "w"), (self.sep, "w"), (self.ctx, "e"), (self.bar, "w"), (self.btn, "w")]
+                 None if compact else (self.pp, "w"), (self.sep, "w"), (self.ctx, "e"), (self.bar, "w"), (self.btn, "w"),
+                 (self.ul, "w")]
         for col, cell in enumerate(cells):
             if cell:
                 w, sticky = cell
-                pad = (2, 4) if w is self.bar else (0, 2) if w is self.re else (0, 6)
+                pad = (2, 4) if w is self.bar else (0, 2) if w in (self.re, self.ul) else (0, 6)
                 w.grid(row=row, column=col, sticky=sticky, padx=pad, pady=1)
 
     def stats(self, show: bool) -> None:
@@ -3365,6 +3372,9 @@ class Row:
         self._re_fg = RED if armed else DIM
         self.re.config(text=("↻?" if armed else "↻") if self._restart else "", fg=self._re_fg,
                        cursor="hand2" if self._restart else "")
+        # ⏏ unload: a loaded Strata model; the server keeps running and loads it again on the next request or ▶
+        self._unload_on = bool(strata and s["up"] and s["loaded"] and not state)
+        self.ul.config(text="⏏" if self._unload_on else "", cursor="hand2" if self._unload_on else "")
         if self._st_on != s["up"]:
             self._st_on = s["up"]
             self.st.config(cursor="hand2" if s["up"] else "")
@@ -3484,7 +3494,7 @@ class Meter:
                 self.pollers[url] = Poller(url, self.cfg["total_resets"]).start()
                 row = Row(self, url)
                 for w in row.widgets:
-                    if w not in (row.btn, row.re, row.st):
+                    if w not in (row.btn, row.re, row.st, row.ul):
                         self.bind_bar(w)
                 self.row_widgets[url] = row
         self._order = urls

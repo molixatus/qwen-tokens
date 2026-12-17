@@ -25,6 +25,7 @@ With several servers, the rows line up:
 | **↻** | restart the server with its launcher (after the status, while it runs) |
 | **stats** (three small bars) | open the server's stats window |
 | **▶ / ■** | start the server (needs a launcher), or stop it and free its RAM and VRAM |
+| **⏏** | Strata: unload the model to free the GPU; the server keeps running (shown while a model is loaded) |
 
 It works with any model llama-server or Strata runs, and any client: Claude Code, OpenCode, a chat UI, scripts. It reads the server directly, so nothing needs a plugin.
 
@@ -78,7 +79,7 @@ Strata servers report all of it. For llama-server the window shows speed and con
 
 Strata servers are detected automatically (from `/health`) and read from Strata's `/metrics`, the same numbers its Monitor tab shows: output speed, tokens generated, prompt-reading speed and context.
 
-On a Strata row the button unloads (**■**) or loads (**▶**) the model: Unload asks Strata to give the GPU back (its server keeps running, and the next request loads the model again); Load loads it now. Strata refuses to unload while a prompt is running, and the notification says so.
+On a Strata row, **⏏** unloads the model: Strata gives the GPU back, its server keeps running, and the next request (or **▶**) loads the model again. Strata refuses to unload while a prompt is running, and the notification says so. **■** stops a Strata server on this computer like any other server (a Strata server on another machine can only be unloaded, so there **■** unloads it).
 
 **Starting Strata:** if Strata is installed, the app adds a launcher for each model set up in Strata (`%LOCALAPPDATA%\Strata\launch\*.json`), started the way Strata starts it. When a Strata launcher and a llama-server launcher use the same port, **▶** prefers Strata (unless you mark another launcher ★), and falls back to llama-server only if Strata's files are missing. It follows Strata's updates by itself. Set `"find_strata": false` in the config file to turn this off.
 
