@@ -38,7 +38,7 @@ from engines import Catalog, Engine, LlamaServer, Option, StrataEngine, engine_f
 
 APP_NAME = "Qwen Tokens"
 APP_ID = "QwenTokens"
-VERSION = "1.10.0"
+VERSION = "1.10.1"
 POLL_S = 0.5
 NAME_RETRY_S = 10
 FIND_EVERY_S = 30  # background auto-find interval
