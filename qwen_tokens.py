@@ -3236,7 +3236,7 @@ class Row:
         self.sep = tk.Label(f, text="|", bg=BG, fg=SEP, font=fo["dim"])
         self.ctx = tk.Label(f, text="-- / --", bg=BG, fg=DIM, font=fo["dim"])
         self.bar = tk.Canvas(f, width=meter.px(BAR_W), height=meter.px(BAR_H), bg=BG, highlightthickness=0)
-        self.btn = tk.Label(f, text="", bg=BG, fg=DIM, font=fo["dim"], cursor="hand2", width=6, anchor="w")
+        self.btn = tk.Label(f, text="", bg=BG, fg=DIM, font=fo["dim"], cursor="hand2", anchor="w")  # as wide as its text
         self.re = tk.Label(f, text="", bg=BG, fg=DIM, font=fo["dim"], cursor="hand2", width=2, anchor="w")
         self.st = tk.Canvas(f, width=meter.px(13), height=meter.px(12), bg=BG, highlightthickness=0)  # opens the stats window
         self._st_on = False
@@ -3244,7 +3244,7 @@ class Row:
         self.st.bind("<Enter>", lambda _e: self.draw_stats_icon(FG))
         self.st.bind("<Leave>", lambda _e: self.draw_stats_icon(DIM))
         # the Strata button after ▶/■: ⏏ unloads a loaded model; on an unloaded server, ■ stops it (a second click within 3 s)
-        self.ul = tk.Label(f, text="", bg=BG, fg=DIM, font=fo["dim"], width=2, anchor="w")
+        self.ul = tk.Label(f, text="", bg=BG, fg=DIM, font=fo["dim"], anchor="w")
         self._ul_action: str | None = None  # "unload" | "stop" | None
         self._ul_fg = DIM
         self._ul_armed_until = 0.0
